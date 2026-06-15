@@ -1,7 +1,8 @@
 # Synthetic FlyCircuit Neuron Instance Segmentation
 
 這個 repository 提供一個可執行的 3D instance segmentation baseline，用於
-`output/` 中 10 顆由 SynthesizeBrain 產生的合成腦。
+`output/leakage_safe_1_20000/` 中有 100 顆由 SynthesizeBrain
+產生的 identity-safe 合成腦：80 train、10 validation、10 test。
 
 ## 問題定義
 
