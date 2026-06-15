@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "neuron-seg"
+version = "0.1.0"
+description = "3D affinity-based instance segmentation baseline for synthesized FlyCircuit brains"
+requires-python = ">=3.11"
+dependencies = [
+  "matplotlib",
+  "nibabel>=5.3",
+  "numpy",
+  "pandas",
+  "PyYAML",
+  "scikit-image",
+  "scipy",
+  "torch",
+  "tqdm",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+

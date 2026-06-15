@@ -1,0 +1,85 @@
+from __future__ import annotations
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+
+def _groups(channels: int) -> int:
+    for groups in (8, 4, 2):
+        if channels % groups == 0:
+            return groups
+    return 1
+
+
+class ResidualBlock(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int) -> None:
+        super().__init__()
+        self.conv1 = nn.Conv3d(in_channels, out_channels, 3, padding=1, bias=False)
+        self.norm1 = nn.GroupNorm(_groups(out_channels), out_channels)
+        self.conv2 = nn.Conv3d(out_channels, out_channels, 3, padding=1, bias=False)
+        self.norm2 = nn.GroupNorm(_groups(out_channels), out_channels)
+        self.skip = (
+            nn.Identity()
+            if in_channels == out_channels
+            else nn.Conv3d(in_channels, out_channels, 1, bias=False)
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        residual = self.skip(x)
+        x = F.silu(self.norm1(self.conv1(x)), inplace=True)
+        x = self.norm2(self.conv2(x))
+        return F.silu(x + residual, inplace=True)
+
+
+class DownBlock(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int) -> None:
+        super().__init__()
+        self.down = nn.Conv3d(in_channels, out_channels, 3, stride=2, padding=1)
+        self.block = ResidualBlock(out_channels, out_channels)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.block(self.down(x))
+
+
+class UpBlock(nn.Module):
+    def __init__(self, in_channels: int, skip_channels: int, out_channels: int) -> None:
+        super().__init__()
+        self.project = nn.Conv3d(in_channels, out_channels, 1)
+        self.block = ResidualBlock(out_channels + skip_channels, out_channels)
+
+    def forward(self, x: torch.Tensor, skip: torch.Tensor) -> torch.Tensor:
+        x = F.interpolate(x, size=skip.shape[2:], mode="trilinear", align_corners=False)
+        x = self.project(x)
+        return self.block(torch.cat([x, skip], dim=1))
+
+
+class AffinityUNet3D(nn.Module):
+    """Predict foreground plus same-instance affinities in +z, +y and +x."""
+
+    def __init__(self, base_channels: int = 16, dropout: float = 0.1) -> None:
+        super().__init__()
+        c = base_channels
+        self.stem = ResidualBlock(1, c)
+        self.down1 = DownBlock(c, 2 * c)
+        self.down2 = DownBlock(2 * c, 4 * c)
+        self.down3 = DownBlock(4 * c, 8 * c)
+        self.bottleneck = nn.Sequential(
+            ResidualBlock(8 * c, 8 * c),
+            nn.Dropout3d(dropout),
+        )
+        self.up2 = UpBlock(8 * c, 4 * c, 4 * c)
+        self.up1 = UpBlock(4 * c, 2 * c, 2 * c)
+        self.up0 = UpBlock(2 * c, c, c)
+        self.head = nn.Conv3d(c, 4, 1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x0 = self.stem(x)
+        x1 = self.down1(x0)
+        x2 = self.down2(x1)
+        x3 = self.bottleneck(self.down3(x2))
+        x = self.up2(x3, x2)
+        x = self.up1(x, x1)
+        x = self.up0(x, x0)
+        return self.head(x)
+

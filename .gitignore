@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+.DS_Store
+
+cache/
+runs/
+reports/
+
+output/
+10_SynthesizedBrains.rar
+
+*.egg-info/
+dist/
+build/
+

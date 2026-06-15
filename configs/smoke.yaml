@@ -1,0 +1,42 @@
+seed: 42
+
+data:
+  cache_dir: cache
+  patch_size: [64, 64, 64]
+  train_samples_per_epoch: 24
+  val_samples_per_epoch: 8
+  foreground_probability: 0.55
+  contact_probability: 0.30
+  num_workers: 0
+
+model:
+  base_channels: 8
+  dropout: 0.0
+
+loss:
+  foreground_pos_weight: 4.0
+  affinity_negative_weight: 2.0
+  foreground_bce_weight: 1.0
+  foreground_dice_weight: 1.0
+  affinity_bce_weight: 1.0
+  affinity_dice_weight: 0.5
+
+training:
+  epochs: 2
+  batch_size: 2
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  amp: true
+  grad_clip_norm: 5.0
+  output_dir: runs/smoke
+  resume: null
+
+inference:
+  patch_size: [64, 64, 64]
+  overlap: 0.5
+  batch_size: 2
+  foreground_threshold: 0.5
+  affinity_threshold: 0.5
+  min_instance_size: 30
+  roi_size: [96, 128, 128]
+

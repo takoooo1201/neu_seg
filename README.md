@@ -1,0 +1,179 @@
+# Synthetic FlyCircuit Neuron Instance Segmentation
+
+這個 repository 提供一個可執行的 3D instance segmentation baseline，用於
+`output/` 中 10 顆由 SynthesizeBrain 產生的合成腦。
+
+## 問題定義
+
+- 輸入：`intensity.nii.gz`，單通道 3D intensity volume。
+- Ground truth：`labels.nii.gz`，背景為 0，每個 neuron 有獨立 label ID。
+- neuron 可以接觸，但不存在 voxel overlap。
+- 目標：由 intensity 預測每個 neuron 的 3D instance mask。
+
+資料中的前景只占不到 1% voxel，因此單看 accuracy 會嚴重高估模型。流程同時報告
+voxel-level precision、recall、F1/Dice、IoU，以及 instance-level IoU matching、
+PQ、AJI、split 和 merge errors。
+
+## 方法
+
+模型是 patch-based 3D residual U-Net，輸出 4 個 channels：
+
+1. neuron foreground probability。
+2. voxel 與 `+z` 鄰居屬於同一 instance 的 affinity。
+3. voxel 與 `+y` 鄰居屬於同一 instance 的 affinity。
+4. voxel 與 `+x` 鄰居屬於同一 instance 的 affinity。
+
+推論後將高 affinity 的 foreground voxels 建成 graph，透過 connected components
+還原 neuron instances。Affinity supervision 可以直接學習在接觸面切開不同 neuron，
+比單純 semantic segmentation 後再做 connected components 更符合此資料特性。
+
+資料切分以完整 synthetic brain 為單位，固定 seed 42：
+
+- 8 brains：training
+- 1 brain：validation
+- 1 brain：test
+
+這可避免同一顆腦的相鄰 patches 洩漏到不同 split。
+
+## 環境
+
+目前 DGX Spark 上已建立獨立環境：
+
+```bash
+conda activate neuron-seg
+```
+
+重新建立環境：
+
+```bash
+conda env create -f environment.yml
+conda activate neuron-seg
+```
+
+此機器使用 `linux-aarch64`。環境中的 PyTorch 2.10.0、CUDA 13.0 已驗證可辨識
+NVIDIA GB10。
+
+## 執行流程
+
+### 1. 預處理與資料分析
+
+壓縮 NIfTI 不適合大量隨機 patch 讀取。以下命令會轉成 z/y/x 排列的 NumPy memmap，
+並預先建立 foreground/contact sampling centers：
+
+```bash
+python scripts/prepare_data.py --input-dir output --cache-dir cache
+python scripts/analyze_dataset.py --cache-dir cache --output-dir reports/dataset
+```
+
+預處理會額外使用約 9.3 GB 磁碟，但能避免訓練期間反覆解壓 10 組 NIfTI。
+
+### 2. 快速 smoke run
+
+```bash
+python scripts/train.py --config configs/smoke.yaml
+python scripts/evaluate.py \
+  --config runs/smoke/config.yaml \
+  --checkpoint runs/smoke/best.pt \
+  --split val \
+  --output-dir reports/smoke
+```
+
+Smoke config 使用較小模型與 contact-centered ROI，目的為確認完整 pipeline 能跑完，
+不是最終模型品質。
+
+已有一組 50-epoch、約 33 秒可重現的展示結果：
+
+```bash
+python scripts/train.py --config configs/demo.yaml
+```
+
+實際全腦數值與產出位置整理在 [RESULTS.md](RESULTS.md)。
+
+### 3. 正式 baseline
+
+```bash
+python scripts/train.py --config configs/baseline.yaml
+python scripts/plot_training.py \
+  --history runs/baseline/history.csv \
+  --output reports/baseline-training.png
+python scripts/evaluate.py \
+  --config runs/baseline/config.yaml \
+  --checkpoint runs/baseline/best.pt \
+  --split val \
+  --output-dir reports/baseline
+```
+
+先用 ROI 調整 `foreground_threshold`、`affinity_threshold` 和
+`min_instance_size`。可先在 validation ROI 執行 grid search：
+
+```bash
+python scripts/tune_postprocessing.py \
+  --config runs/baseline/config.yaml \
+  --checkpoint runs/baseline/best.pt \
+  --output-dir reports/baseline-tuning
+```
+
+若 ROI 參數在完整 validation brain 上產生過多碎片，可再執行一次
+`--full-volume` search，並將 `--min-instance-sizes` 改成較大的候選值。這仍只使用
+validation split：
+
+```bash
+python scripts/tune_postprocessing.py \
+  --config runs/baseline/config.yaml \
+  --checkpoint runs/baseline/best.pt \
+  --full-volume \
+  --min-instance-sizes 300,800,1500 \
+  --output-dir reports/baseline-full-tuning
+```
+
+將 `best_thresholds.json` 中的數值用 CLI 套回評估。設定確認後才跑完整
+validation volume：
+
+```bash
+python scripts/evaluate.py \
+  --config runs/baseline/config.yaml \
+  --checkpoint runs/baseline/best.pt \
+  --split val \
+  --full-volume \
+  --foreground-threshold 0.5 \
+  --affinity-threshold 0.4 \
+  --min-instance-size 100 \
+  --output-dir reports/baseline-full
+```
+
+## 輸出
+
+每次訓練會產生：
+
+- `history.csv`：每 epoch 的 loss、foreground 與 affinity metrics。
+- `best.pt`：validation loss 最低的 checkpoint。
+- `latest.pt`：最新 checkpoint。
+- `config.yaml`：實際執行設定。
+
+每次評估會產生：
+
+- `metrics.json`：voxel-level 和 instance-level metrics。
+- `prediction_labels.nii.gz`：預測 instance label volume。
+- `foreground_probability.nii.gz`：foreground probability。
+- `comparison.png`：selected slice 與 MIP 的 ground truth/prediction 比較。
+
+## 指標解讀
+
+- `voxel_accuracy`：受大量背景影響，只能作為輔助。
+- `voxel_precision/recall/f1/dice/iou`：foreground segmentation 品質。
+- `instance_precision/recall/f1_50`：prediction 與 ground truth 在 IoU 0.5 下的一對一配對。
+- `panoptic_quality_50`：同時考慮 recognition 與 matched instance IoU。
+- `aggregated_jaccard_index`：instance-aware 的整體 overlap。
+- `split_object_count`：一個 ground-truth neuron 被切成多個 prediction。
+- `merge_object_count`：多個 ground-truth neurons 被合成一個 prediction。
+
+對這份資料而言，`merge_object_count` 和 contact-centered ROI 圖最能反映模型是否
+真的學會分開互相接觸的 neurons。
+
+## 建議實驗順序
+
+1. 跑 smoke config，確認資料、CUDA、loss、checkpoint、NIfTI 與 PNG 全部正常。
+2. 用 baseline config 訓練至少 50-100 epochs。
+3. 在 validation ROI 調整兩個 probability thresholds。
+4. 固定 thresholds 後跑完整 validation brain。
+5. 最後只對 test brain 評估一次，避免反覆以 test set 調參。
