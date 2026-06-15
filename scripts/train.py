@@ -14,7 +14,7 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from neuron_seg.config import load_config, save_config
-from neuron_seg.data import RandomPatchDataset, load_split_cases
+from neuron_seg.data import RandomPatchDataset, load_manifest, load_split_cases
 from neuron_seg.losses import AffinityLoss
 from neuron_seg.metrics import BinaryCounts, update_batch_counts
 from neuron_seg.model import AffinityUNet3D
@@ -25,6 +25,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", type=Path, default=Path("configs/baseline.yaml"))
     parser.add_argument("--epochs", type=int)
     parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--resume", type=Path)
     return parser.parse_args()
 
 
@@ -144,6 +145,8 @@ def main() -> None:
         config["training"]["epochs"] = args.epochs
     if args.output_dir is not None:
         config["training"]["output_dir"] = str(args.output_dir)
+    if args.resume is not None:
+        config["training"]["resume"] = str(args.resume)
 
     seed_everything(int(config["seed"]))
     torch.set_float32_matmul_precision("high")
@@ -153,9 +156,15 @@ def main() -> None:
     save_config(config, output_dir / "config.yaml")
 
     data_config = config["data"]
+    manifest = load_manifest(data_config["cache_dir"])
+    (output_dir / "dataset_manifest.json").write_text(
+        json.dumps(manifest, indent=2), encoding="utf-8"
+    )
     patch_size = tuple(data_config["patch_size"])
+    train_cases = load_split_cases(data_config["cache_dir"], "train")
+    val_cases = load_split_cases(data_config["cache_dir"], "val")
     train_dataset = RandomPatchDataset(
-        load_split_cases(data_config["cache_dir"], "train"),
+        train_cases,
         patch_size=patch_size,
         samples_per_epoch=int(data_config["train_samples_per_epoch"]),
         foreground_probability=float(data_config["foreground_probability"]),
@@ -164,7 +173,7 @@ def main() -> None:
         augment=True,
     )
     val_dataset = RandomPatchDataset(
-        load_split_cases(data_config["cache_dir"], "val"),
+        val_cases,
         patch_size=patch_size,
         samples_per_epoch=int(data_config["val_samples_per_epoch"]),
         foreground_probability=float(data_config["foreground_probability"]),
@@ -196,6 +205,24 @@ def main() -> None:
         optimizer, T_max=max(total_steps, 1)
     )
     criterion = AffinityLoss(config["loss"])
+    parameter_count = sum(parameter.numel() for parameter in model.parameters())
+    print(
+        json.dumps(
+            {
+                "device": str(device),
+                "train_cases": len(train_cases),
+                "val_cases": len(val_cases),
+                "train_samples_per_epoch": len(train_dataset),
+                "val_samples_per_epoch": len(val_dataset),
+                "patch_size": list(patch_size),
+                "batch_size": int(config["training"]["batch_size"]),
+                "model_parameters": parameter_count,
+                "split_manifest_fingerprint": manifest.get(
+                    "split_manifest_fingerprint"
+                ),
+            }
+        )
+    )
 
     start_epoch = 0
     best_val_loss = float("inf")

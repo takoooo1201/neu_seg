@@ -1,7 +1,7 @@
 # Synthetic FlyCircuit Neuron Instance Segmentation
 
 這個 repository 提供一個可執行的 3D instance segmentation baseline，用於
-`output/leakage_safe_1_20000/` 中有 100 顆由 SynthesizeBrain
+`leakage_safe_1_20000/` 中有 100 顆由 SynthesizeBrain
 產生的 identity-safe 合成腦：80 train、10 validation、10 test。
 
 ## 問題定義
@@ -64,23 +64,24 @@ NVIDIA GB10。
 
 ```bash
 python scripts/prepare_data.py \
-  --input-dir output/leakage_safe_1_20000 \
-  --cache-dir cache \
-  --overwrite
-python scripts/analyze_dataset.py --cache-dir cache --output-dir reports/dataset
+  --input-dir leakage_safe_1_20000 \
+  --cache-dir cache/leakage_safe_1_20000
+python scripts/analyze_dataset.py \
+  --cache-dir cache/leakage_safe_1_20000 \
+  --output-dir reports/100brain-dataset
 ```
 
-預處理會額外使用約 9.3 GB 磁碟，但能避免訓練期間反覆解壓 10 組 NIfTI。
+100 顆資料的預處理 cache 約需 88 GB，但能避免訓練期間反覆解壓 NIfTI。
 
 ### 2. 快速 smoke run
 
 ```bash
-python scripts/train.py --config configs/smoke.yaml
+python scripts/train.py --config configs/100brain_smoke.yaml
 python scripts/evaluate.py \
-  --config runs/smoke/config.yaml \
-  --checkpoint runs/smoke/best.pt \
+  --config runs/100brain_smoke/config.yaml \
+  --checkpoint runs/100brain_smoke/best.pt \
   --split val \
-  --output-dir reports/smoke
+  --output-dir reports/100brain-smoke
 ```
 
 Smoke config 使用較小模型與 contact-centered ROI，目的為確認完整 pipeline 能跑完，
@@ -97,15 +98,34 @@ python scripts/train.py --config configs/demo.yaml
 ### 3. 正式 baseline
 
 ```bash
-python scripts/train.py --config configs/baseline.yaml
+python scripts/train.py --config configs/100brain.yaml
 python scripts/plot_training.py \
-  --history runs/baseline/history.csv \
-  --output reports/baseline-training.png
+  --history runs/100brain/history.csv \
+  --output reports/100brain-training.png
 python scripts/evaluate.py \
-  --config runs/baseline/config.yaml \
-  --checkpoint runs/baseline/best.pt \
+  --config runs/100brain/config.yaml \
+  --checkpoint runs/100brain/best.pt \
   --split val \
-  --output-dir reports/baseline
+  --output-dir reports/100brain
+```
+
+正式設定每個 epoch 抽取 1,600 個 training patches，平均每顆 training brain
+20 個 patches；validation 每顆 40 個 patches。50 epochs 後每顆 training brain
+約會被抽到 1,000 個不同 patches。
+
+若訓練中斷，可從最新 checkpoint 接續：
+
+```bash
+python scripts/train.py \
+  --config configs/100brain.yaml \
+  --resume runs/100brain/latest.pt
+```
+
+查看背景訓練狀態：
+
+```bash
+tmux attach -t neuron100_train
+# Ctrl-b，再按 d 可離開但保持訓練
 ```
 
 先用 ROI 調整 `foreground_threshold`、`affinity_threshold` 和
@@ -113,9 +133,9 @@ python scripts/evaluate.py \
 
 ```bash
 python scripts/tune_postprocessing.py \
-  --config runs/baseline/config.yaml \
-  --checkpoint runs/baseline/best.pt \
-  --output-dir reports/baseline-tuning
+  --config runs/100brain/config.yaml \
+  --checkpoint runs/100brain/best.pt \
+  --output-dir reports/100brain-tuning
 ```
 
 若 ROI 參數在完整 validation brain 上產生過多碎片，可再執行一次
@@ -124,11 +144,11 @@ validation split：
 
 ```bash
 python scripts/tune_postprocessing.py \
-  --config runs/baseline/config.yaml \
-  --checkpoint runs/baseline/best.pt \
+  --config runs/100brain/config.yaml \
+  --checkpoint runs/100brain/best.pt \
   --full-volume \
   --min-instance-sizes 300,800,1500 \
-  --output-dir reports/baseline-full-tuning
+  --output-dir reports/100brain-full-tuning
 ```
 
 將 `best_thresholds.json` 中的數值用 CLI 套回評估。設定確認後才跑完整
@@ -136,14 +156,14 @@ validation volume：
 
 ```bash
 python scripts/evaluate.py \
-  --config runs/baseline/config.yaml \
-  --checkpoint runs/baseline/best.pt \
+  --config runs/100brain/config.yaml \
+  --checkpoint runs/100brain/best.pt \
   --split val \
   --full-volume \
   --foreground-threshold 0.5 \
   --affinity-threshold 0.4 \
-  --min-instance-size 100 \
-  --output-dir reports/baseline-full
+  --min-instance-size 1500 \
+  --output-dir reports/100brain-full
 ```
 
 ## 輸出
@@ -177,8 +197,8 @@ python scripts/evaluate.py \
 
 ## 建議實驗順序
 
-1. 跑 smoke config，確認資料、CUDA、loss、checkpoint、NIfTI 與 PNG 全部正常。
-2. 用 baseline config 訓練至少 50-100 epochs。
+1. 跑 `100brain_smoke` config，確認資料、CUDA、loss 與 checkpoint 全部正常。
+2. 用 `100brain` config 訓練 50 epochs。
 3. 在 validation ROI 調整兩個 probability thresholds。
 4. 固定 thresholds 後跑完整 validation brain。
 5. 最後只對 test brain 評估一次，避免反覆以 test set 調參。

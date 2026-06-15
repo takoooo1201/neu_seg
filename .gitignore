@@ -9,9 +9,10 @@ runs/
 reports/
 
 output/
+leakage_safe_1_20000/
+SynthesizeBrain/
 10_SynthesizedBrains.rar
 
 *.egg-info/
 dist/
 build/
-
