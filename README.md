@@ -27,13 +27,14 @@ PQ、AJI、split 和 merge errors。
 還原 neuron instances。Affinity supervision 可以直接學習在接觸面切開不同 neuron，
 比單純 semantic segmentation 後再做 connected components 更符合此資料特性。
 
-資料切分以完整 synthetic brain 為單位，固定 seed 42：
+資料切分由 SynthesizeBrain 在**原始 FlyCircuit neuron identity** 層級完成：
 
-- 8 brains：training
-- 1 brain：validation
-- 1 brain：test
+- 同一原始 neuron 的所有衍生 volume 只能屬於 train、validation、test 其中之一。
+- 每個 synthetic brain 的 `run_metadata.json` 與 `neuron_list.tsv` 都記錄 split。
+- `prepare_data.py` 直接沿用這個 split，並檢查跨 split identity 交集為零。
 
-這可避免同一顆腦的相鄰 patches 洩漏到不同 split。
+僅按 synthetic brain 隨機切分是不夠的，因為同一原始 neuron 可能出現在多顆合成腦；
+舊版 8/1/1 brain-level split 已停用。
 
 ## 環境
 
@@ -61,7 +62,10 @@ NVIDIA GB10。
 並預先建立 foreground/contact sampling centers：
 
 ```bash
-python scripts/prepare_data.py --input-dir output --cache-dir cache
+python scripts/prepare_data.py \
+  --input-dir output/leakage_safe_1_20000 \
+  --cache-dir cache \
+  --overwrite
 python scripts/analyze_dataset.py --cache-dir cache --output-dir reports/dataset
 ```
 
