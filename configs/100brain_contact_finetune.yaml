@@ -1,0 +1,42 @@
+seed: 43
+
+data:
+  cache_dir: cache/leakage_safe_1_20000
+  patch_size: [96, 96, 96]
+  train_samples_per_epoch: 2400
+  val_samples_per_epoch: 400
+  foreground_probability: 0.45
+  contact_probability: 0.45
+  num_workers: 4
+
+model:
+  base_channels: 16
+  dropout: 0.1
+
+loss:
+  foreground_pos_weight: 4.0
+  affinity_negative_weight: 1.5
+  foreground_bce_weight: 1.0
+  foreground_dice_weight: 1.0
+  affinity_bce_weight: 1.2
+  affinity_dice_weight: 1.0
+
+training:
+  epochs: 20
+  batch_size: 2
+  learning_rate: 0.0001
+  weight_decay: 0.0001
+  amp: true
+  grad_clip_norm: 5.0
+  output_dir: runs/100brain_contact_finetune
+  resume: null
+  init_checkpoint: runs/100brain/best.pt
+
+inference:
+  patch_size: [96, 96, 96]
+  overlap: 0.5
+  batch_size: 2
+  foreground_threshold: 0.55
+  affinity_threshold: 0.4
+  min_instance_size: 1500
+  roi_size: [160, 256, 256]

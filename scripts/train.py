@@ -26,6 +26,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--epochs", type=int)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--resume", type=Path)
+    parser.add_argument("--init-checkpoint", type=Path)
     return parser.parse_args()
 
 
@@ -147,6 +148,10 @@ def main() -> None:
         config["training"]["output_dir"] = str(args.output_dir)
     if args.resume is not None:
         config["training"]["resume"] = str(args.resume)
+    if args.init_checkpoint is not None:
+        config["training"]["init_checkpoint"] = str(args.init_checkpoint)
+    if config["training"].get("resume") and config["training"].get("init_checkpoint"):
+        raise ValueError("Use either resume or init_checkpoint, not both.")
 
     seed_everything(int(config["seed"]))
     torch.set_float32_matmul_precision("high")
@@ -227,6 +232,12 @@ def main() -> None:
     start_epoch = 0
     best_val_loss = float("inf")
     resume = config["training"].get("resume")
+    init_checkpoint = config["training"].get("init_checkpoint")
+    if init_checkpoint:
+        checkpoint = torch.load(
+            init_checkpoint, map_location=device, weights_only=False
+        )
+        model.load_state_dict(checkpoint["model"])
     if resume:
         checkpoint = torch.load(resume, map_location=device, weights_only=False)
         model.load_state_dict(checkpoint["model"])
