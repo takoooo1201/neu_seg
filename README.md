@@ -135,6 +135,10 @@ tmux attach -t neuron100_train
 python scripts/tune_postprocessing.py \
   --config runs/100brain/config.yaml \
   --checkpoint runs/100brain/best.pt \
+  --all-cases \
+  --foreground-thresholds 0.45,0.5,0.55,0.6 \
+  --affinity-thresholds 0.3,0.4,0.5,0.6 \
+  --min-instance-sizes 300,800,1500,3000 \
   --output-dir reports/100brain-tuning
 ```
 
@@ -159,12 +163,33 @@ python scripts/evaluate.py \
   --config runs/100brain/config.yaml \
   --checkpoint runs/100brain/best.pt \
   --split val \
+  --all-cases \
   --full-volume \
-  --foreground-threshold 0.5 \
+  --foreground-threshold 0.6 \
   --affinity-threshold 0.4 \
   --min-instance-size 1500 \
+  --no-save-probability \
   --output-dir reports/100brain-full
 ```
+
+最後才用同一組 validation 選出的 threshold 跑 test split：
+
+```bash
+python scripts/evaluate.py \
+  --config runs/100brain/config.yaml \
+  --checkpoint runs/100brain/best.pt \
+  --split test \
+  --all-cases \
+  --full-volume \
+  --foreground-threshold 0.6 \
+  --affinity-threshold 0.4 \
+  --min-instance-size 1500 \
+  --no-save-probability \
+  --output-dir reports/100brain-full-test
+```
+
+`--no-save-probability` 仍會輸出 `prediction_labels.nii.gz` 和 `comparison.png`，
+但不儲存大型 foreground probability volume。
 
 ## 輸出
 
@@ -181,6 +206,8 @@ python scripts/evaluate.py \
 - `prediction_labels.nii.gz`：預測 instance label volume。
 - `foreground_probability.nii.gz`：foreground probability。
 - `comparison.png`：selected slice 與 MIP 的 ground truth/prediction 比較。
+- `metrics.csv` / `summary.json`：使用 `--all-cases` 時的 per-case 和 aggregate
+  指標。
 
 ## 指標解讀
 

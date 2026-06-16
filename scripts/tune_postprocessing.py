@@ -12,7 +12,12 @@ import torch
 from tqdm import tqdm
 
 from neuron_seg.config import load_config
-from neuron_seg.data import choose_roi_start, load_split_cases, normalize_intensity
+from neuron_seg.data import (
+    PreparedCase,
+    choose_roi_start,
+    load_split_cases,
+    normalize_intensity,
+)
 from neuron_seg.inference import affinities_to_instances, sliding_window_predict
 from neuron_seg.metrics import instance_metrics, semantic_metrics
 from neuron_seg.model import AffinityUNet3D
@@ -26,11 +31,51 @@ def int_list(value: str) -> list[int]:
     return [int(item) for item in value.split(",")]
 
 
+def json_ready(value):
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
+
+
+def choose_roi(
+    case: PreparedCase,
+    intensity_shape: tuple[int, int, int],
+    config: dict,
+    full_volume: bool,
+) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    if full_volume:
+        return (0, 0, 0), tuple(int(value) for value in intensity_shape)
+
+    roi_size = tuple(
+        min(int(size), dimension)
+        for size, dimension in zip(
+            config["inference"]["roi_size"], intensity_shape, strict=True
+        )
+    )
+    contact_centers = np.load(case.contact_centers_path)
+    if len(contact_centers):
+        center = contact_centers[len(contact_centers) // 2]
+    else:
+        foreground_centers = np.load(case.foreground_centers_path)
+        center = foreground_centers[len(foreground_centers) // 2]
+    return choose_roi_start(intensity_shape, roi_size, center), roi_size
+
+
+def add_selection_score(metrics: dict[str, float]) -> None:
+    metrics["selection_score"] = (
+        metrics["instance_f1_50"]
+        + 0.25 * metrics["aggregated_jaccard_index"]
+        + 0.10 * metrics["voxel_dice"]
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, default=Path("reports/tuning"))
+    parser.add_argument("--case-id")
+    parser.add_argument("--all-cases", action="store_true")
     parser.add_argument("--full-volume", action="store_true")
     parser.add_argument(
         "--foreground-thresholds", type=float_list, default=[0.45, 0.5, 0.55]
@@ -44,42 +89,18 @@ def main() -> None:
     args = parser.parse_args()
 
     config = load_config(args.config)
-    case = load_split_cases(config["data"]["cache_dir"], "val")[0]
-    intensity = np.load(case.intensity_path, mmap_mode="r")
-    truth = np.load(case.labels_path, mmap_mode="r")
-    if args.full_volume:
-        roi_size = tuple(int(value) for value in intensity.shape)
-        start = (0, 0, 0)
-    else:
-        roi_size = tuple(
-            min(int(size), dimension)
-            for size, dimension in zip(
-                config["inference"]["roi_size"], intensity.shape, strict=True
-            )
-        )
-        contact_centers = np.load(case.contact_centers_path)
-        center = contact_centers[len(contact_centers) // 2]
-        start = choose_roi_start(intensity.shape, roi_size, center)
-    slices = tuple(
-        slice(offset, offset + size)
-        for offset, size in zip(start, roi_size, strict=True)
-    )
-    image_roi = normalize_intensity(np.asarray(intensity[slices]), case.metadata)
-    truth_roi = np.asarray(truth[slices])
+    cases = load_split_cases(config["data"]["cache_dir"], "val")
+    if args.case_id:
+        cases = [case for case in cases if case.case_id == args.case_id]
+        if not cases:
+            raise ValueError(f"Case {args.case_id} is not in validation split")
+    elif not args.all_cases:
+        cases = cases[:1]
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = AffinityUNet3D(**config["model"]).to(device)
     checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
     model.load_state_dict(checkpoint["model"])
-    probability = sliding_window_predict(
-        model,
-        image_roi,
-        patch_size=tuple(config["inference"]["patch_size"]),
-        overlap=float(config["inference"]["overlap"]),
-        batch_size=int(config["inference"]["batch_size"]),
-        device=device,
-        amp=bool(config["training"]["amp"]),
-    )
 
     rows = []
     combinations = list(
@@ -89,40 +110,75 @@ def main() -> None:
             args.min_instance_sizes,
         )
     )
-    for foreground_threshold, affinity_threshold, min_instance_size in tqdm(
-        combinations, desc="Threshold search"
-    ):
-        prediction = affinities_to_instances(
-            probability[0],
-            probability[1:],
-            foreground_threshold=foreground_threshold,
-            affinity_threshold=affinity_threshold,
-            min_instance_size=min_instance_size,
+    for case in tqdm(cases, desc="Validation cases"):
+        intensity = np.load(case.intensity_path, mmap_mode="r")
+        truth = np.load(case.labels_path, mmap_mode="r")
+        start, roi_size = choose_roi(case, intensity.shape, config, args.full_volume)
+        slices = tuple(
+            slice(offset, offset + size)
+            for offset, size in zip(start, roi_size, strict=True)
         )
-        metrics = semantic_metrics(prediction > 0, truth_roi > 0)
-        metrics.update(instance_metrics(prediction, truth_roi, iou_threshold=0.5))
-        metrics.update(
-            {
-                "foreground_threshold": foreground_threshold,
-                "affinity_threshold": affinity_threshold,
-                "min_instance_size": min_instance_size,
-            }
+        image_roi = normalize_intensity(np.asarray(intensity[slices]), case.metadata)
+        truth_roi = np.asarray(truth[slices])
+        probability = sliding_window_predict(
+            model,
+            image_roi,
+            patch_size=tuple(config["inference"]["patch_size"]),
+            overlap=float(config["inference"]["overlap"]),
+            batch_size=int(config["inference"]["batch_size"]),
+            device=device,
+            amp=bool(config["training"]["amp"]),
         )
-        metrics["selection_score"] = (
-            metrics["instance_f1_50"]
-            + 0.25 * metrics["aggregated_jaccard_index"]
-            + 0.10 * metrics["voxel_dice"]
-        )
-        rows.append(metrics)
-        del prediction
+        for foreground_threshold, affinity_threshold, min_instance_size in tqdm(
+            combinations, desc=f"Threshold search {case.case_id}", leave=False
+        ):
+            prediction = affinities_to_instances(
+                probability[0],
+                probability[1:],
+                foreground_threshold=foreground_threshold,
+                affinity_threshold=affinity_threshold,
+                min_instance_size=min_instance_size,
+            )
+            metrics = semantic_metrics(prediction > 0, truth_roi > 0)
+            metrics.update(instance_metrics(prediction, truth_roi, iou_threshold=0.5))
+            metrics.update(
+                {
+                    "case_id": case.case_id,
+                    "roi_start_zyx": list(start),
+                    "roi_shape_zyx": list(roi_size),
+                    "foreground_threshold": foreground_threshold,
+                    "affinity_threshold": affinity_threshold,
+                    "min_instance_size": min_instance_size,
+                }
+            )
+            add_selection_score(metrics)
+            rows.append(metrics)
+            del prediction
+        del probability, image_roi, truth_roi
 
-    table = pd.DataFrame(rows).sort_values("selection_score", ascending=False)
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    case_table = pd.DataFrame(rows)
+    case_table.to_csv(args.output_dir / "threshold_search_cases.csv", index=False)
+    group_columns = [
+        "foreground_threshold",
+        "affinity_threshold",
+        "min_instance_size",
+    ]
+    metric_columns = [
+        column
+        for column in case_table.select_dtypes(include="number").columns
+        if column not in group_columns
+    ]
+    table = (
+        case_table.groupby(group_columns, as_index=False)[metric_columns]
+        .mean()
+        .sort_values("selection_score", ascending=False)
+    )
+    table["case_count"] = len(cases)
     table.to_csv(args.output_dir / "threshold_search.csv", index=False)
-    best = table.iloc[0].to_dict()
-    best["case_id"] = case.case_id
-    best["roi_start_zyx"] = list(start)
-    best["roi_shape_zyx"] = list(roi_size)
+    best = {key: json_ready(value) for key, value in table.iloc[0].to_dict().items()}
+    best["case_ids"] = [case.case_id for case in cases]
+    best["full_volume"] = args.full_volume
     (args.output_dir / "best_thresholds.json").write_text(
         json.dumps(best, indent=2), encoding="utf-8"
     )
