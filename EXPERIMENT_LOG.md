@@ -1,0 +1,874 @@
+# Neuron Instance Segmentation Experiment Log
+
+Date: 2026-06-18  
+Workspace: `/home/usr1201/neuron_seg`  
+Task: synthetic FlyCircuit brain neuron instance segmentation on `leakage_safe_1_20000`.
+
+## 1. 本次訓練目標
+
+目標是用 100 個新生成的 synthetic brain 訓練/評估 neuron instance segmentation pipeline，先跑出可視化與量化結果給教授看，再針對目前主要錯誤做改善。
+
+目前任務重點：
+
+- 最終任務是 **instance segmentation**，不是 semantic segmentation。
+- 輸入是 synthetic brain 3D volume。
+- 輸出是 3D instance label volume，可視覺化分析。
+- 使用 synthetic labels 做 supervised training。
+- 目前只處理 `.nii.gz`，暫不處理 `.am`。
+- 暫不考慮「9 那種圖」或真實資料 ground truth。
+
+目前模型輸出不是直接預測 instance id，而是：
+
+- foreground probability
+- local affinity probability
+- 後處理用 threshold + connected components 產生 instance labels
+
+主要想改善的問題：
+
+- 接觸區域 neuron 容易被切錯。
+- full-volume 評估顯示主要錯誤偏向 **split / over-segmentation**，merge 是次要問題。
+- 希望提高 precision、降低 split，同時不要犧牲太多 recall。
+
+## 2. 資料與模型設定
+
+資料 cache:
+
+```text
+cache/leakage_safe_1_20000
+```
+
+主要模型:
+
+```text
+AffinityUNet3D
+base_channels: 16
+dropout: 0.1
+patch_size: [96, 96, 96]
+batch_size: 2
+AMP: true
+```
+
+主要評估方式:
+
+- full-volume sliding-window inference
+- `foreground_threshold`
+- `affinity_threshold`
+- `min_instance_size`
+- instance matching at IoU 0.5 and 0.75
+- voxel-level metrics
+- PQ / AJI
+- split / merge count
+
+## 3. 使用的 Config / Checkpoint / Output Dir
+
+### Baseline 50 epoch
+
+Config:
+
+```text
+configs/100brain.yaml
+```
+
+Training output:
+
+```text
+runs/100brain
+```
+
+Checkpoint:
+
+```text
+runs/100brain/best.pt
+runs/100brain/latest.pt
+```
+
+重要 config:
+
+```yaml
+seed: 42
+data:
+  cache_dir: cache/leakage_safe_1_20000
+  train_samples_per_epoch: 1600
+  val_samples_per_epoch: 400
+  foreground_probability: 0.55
+  contact_probability: 0.30
+loss:
+  foreground_pos_weight: 4.0
+  affinity_negative_weight: 2.0
+  affinity_bce_weight: 1.0
+  affinity_dice_weight: 0.5
+training:
+  epochs: 50
+  learning_rate: 0.0003
+inference:
+  foreground_threshold: 0.5
+  affinity_threshold: 0.4
+  min_instance_size: 1500
+```
+
+Full-volume reports:
+
+```text
+reports/100brain-full-val
+reports/100brain-full-test
+```
+
+### Baseline threshold tuning
+
+Tuning output:
+
+```text
+reports/100brain-val-roi-precision-tuning
+```
+
+Best ROI threshold:
+
+```text
+foreground_threshold: 0.6
+affinity_threshold: 0.35
+min_instance_size: 1500
+```
+
+Full-volume reports:
+
+```text
+reports/100brain-full-val-aff035
+reports/100brain-full-test-aff035
+```
+
+### Contact-heavy fine-tune 20 epoch
+
+Config:
+
+```text
+configs/100brain_contact_finetune.yaml
+```
+
+Training output:
+
+```text
+runs/100brain_contact_finetune
+```
+
+Init checkpoint:
+
+```text
+runs/100brain/best.pt
+```
+
+Checkpoint:
+
+```text
+runs/100brain_contact_finetune/best.pt
+runs/100brain_contact_finetune/latest.pt
+```
+
+重要 config:
+
+```yaml
+seed: 43
+data:
+  cache_dir: cache/leakage_safe_1_20000
+  train_samples_per_epoch: 2400
+  val_samples_per_epoch: 400
+  foreground_probability: 0.45
+  contact_probability: 0.45
+loss:
+  foreground_pos_weight: 4.0
+  affinity_negative_weight: 1.5
+  affinity_bce_weight: 1.2
+  affinity_dice_weight: 1.0
+training:
+  epochs: 20
+  learning_rate: 0.0001
+  init_checkpoint: runs/100brain/best.pt
+inference:
+  foreground_threshold: 0.55
+  affinity_threshold: 0.4
+  min_instance_size: 1500
+```
+
+Reports:
+
+```text
+reports/100brain-contact-finetune-val-roi-tuning
+reports/100brain-contact-finetune-full-val
+reports/100brain-contact-finetune-full-test
+```
+
+### Contact-heavy plus20
+
+User command used one more 20 epoch run from the previous fine-tune best checkpoint.
+
+Generated config:
+
+```text
+runs/100brain_contact_finetune_plus20/config.yaml
+```
+
+Training output:
+
+```text
+runs/100brain_contact_finetune_plus20
+```
+
+Init checkpoint:
+
+```text
+runs/100brain_contact_finetune/best.pt
+```
+
+Checkpoint:
+
+```text
+runs/100brain_contact_finetune_plus20/best.pt
+runs/100brain_contact_finetune_plus20/latest.pt
+```
+
+Reports:
+
+```text
+reports/100brain-contact-finetune-plus20-full-val
+reports/100brain-contact-finetune-plus20-full-test
+```
+
+Important note:
+
+```text
+--init-checkpoint reloads model weights only.
+It does not resume optimizer/scheduler state like --resume.
+```
+
+So plus20 is a new 20 epoch training run initialized from `runs/100brain_contact_finetune/best.pt`, not a strict epoch 21-40 continuation.
+
+## 4. 跑過的主要 Commands
+
+### Baseline threshold tuning
+
+```bash
+scripts/tune_postprocessing.py \
+  --config runs/100brain/config.yaml \
+  --checkpoint runs/100brain/best.pt \
+  --all-cases \
+  --foreground-thresholds 0.55,0.6,0.65,0.7 \
+  --affinity-thresholds 0.15,0.2,0.25,0.3,0.35,0.4 \
+  --min-instance-sizes 1500,3000,5000,8000 \
+  --output-dir reports/100brain-val-roi-precision-tuning
+```
+
+### Baseline full-volume evaluation, threshold `affinity=0.35`
+
+```bash
+/home/usr1201/miniconda3/envs/neuron-seg/bin/python -u scripts/evaluate.py \
+  --config runs/100brain/config.yaml \
+  --checkpoint runs/100brain/best.pt \
+  --split val \
+  --all-cases \
+  --full-volume \
+  --foreground-threshold 0.6 \
+  --affinity-threshold 0.35 \
+  --min-instance-size 1500 \
+  --no-save-probability \
+  --output-dir reports/100brain-full-val-aff035
+```
+
+```bash
+/home/usr1201/miniconda3/envs/neuron-seg/bin/python -u scripts/evaluate.py \
+  --config runs/100brain/config.yaml \
+  --checkpoint runs/100brain/best.pt \
+  --split test \
+  --all-cases \
+  --full-volume \
+  --foreground-threshold 0.6 \
+  --affinity-threshold 0.35 \
+  --min-instance-size 1500 \
+  --no-save-probability \
+  --output-dir reports/100brain-full-test-aff035
+```
+
+### Contact-heavy fine-tune 20 epoch
+
+```bash
+/usr/bin/time -v /home/usr1201/miniconda3/envs/neuron-seg/bin/python -u scripts/train.py \
+  --config configs/100brain_contact_finetune.yaml \
+  2>&1 | tee runs/100brain-contact-finetune-console.log
+```
+
+This run completed normally.
+
+Elapsed:
+
+```text
+1:13:11
+```
+
+### Contact-heavy ROI threshold tuning
+
+```bash
+/usr/bin/time -v /home/usr1201/miniconda3/envs/neuron-seg/bin/python -u scripts/tune_postprocessing.py \
+  --config runs/100brain_contact_finetune/config.yaml \
+  --checkpoint runs/100brain_contact_finetune/best.pt \
+  --all-cases \
+  --foreground-thresholds 0.55,0.6,0.65 \
+  --affinity-thresholds 0.25,0.3,0.35,0.4,0.45 \
+  --min-instance-sizes 1500,3000 \
+  --output-dir reports/100brain-contact-finetune-val-roi-tuning
+```
+
+Best ROI threshold:
+
+```text
+foreground_threshold: 0.55
+affinity_threshold: 0.4
+min_instance_size: 1500
+```
+
+### Contact-heavy full-volume evaluation
+
+```bash
+/usr/bin/time -v /home/usr1201/miniconda3/envs/neuron-seg/bin/python -u scripts/evaluate.py \
+  --config runs/100brain_contact_finetune/config.yaml \
+  --checkpoint runs/100brain_contact_finetune/best.pt \
+  --split val \
+  --all-cases \
+  --full-volume \
+  --foreground-threshold 0.55 \
+  --affinity-threshold 0.4 \
+  --min-instance-size 1500 \
+  --no-save-probability \
+  --output-dir reports/100brain-contact-finetune-full-val
+```
+
+```bash
+/usr/bin/time -v /home/usr1201/miniconda3/envs/neuron-seg/bin/python -u scripts/evaluate.py \
+  --config runs/100brain_contact_finetune/config.yaml \
+  --checkpoint runs/100brain_contact_finetune/best.pt \
+  --split test \
+  --all-cases \
+  --full-volume \
+  --foreground-threshold 0.55 \
+  --affinity-threshold 0.4 \
+  --min-instance-size 1500 \
+  --no-save-probability \
+  --output-dir reports/100brain-contact-finetune-full-test
+```
+
+Elapsed:
+
+```text
+val:  11:30.19
+test: 11:07.02
+```
+
+### Plus20 training
+
+User-provided command:
+
+```bash
+mkdir -p runs/100brain_contact_finetune_plus20 && \
+/usr/bin/time -v /home/usr1201/miniconda3/envs/neuron-seg/bin/python -u scripts/train.py \
+  --config configs/100brain_contact_finetune.yaml \
+  --init-checkpoint runs/100brain_contact_finetune/best.pt \
+  --epochs 20 \
+  --output-dir runs/100brain_contact_finetune_plus20 \
+  2>&1 | tee runs/100brain_contact_finetune_plus20/console.log
+```
+
+Observed files:
+
+```text
+runs/100brain_contact_finetune_plus20/history.csv
+runs/100brain_contact_finetune_plus20/best.pt
+runs/100brain_contact_finetune_plus20/latest.pt
+runs/100brain_contact_finetune_plus20/config.yaml
+runs/100brain_contact_finetune_plus20/dataset_manifest.json
+```
+
+`console.log` was not found in the output directory during inspection, but the checkpoints and `history.csv` exist, so training completed.
+
+### Plus20 full-volume evaluation
+
+```bash
+/usr/bin/time -v /home/usr1201/miniconda3/envs/neuron-seg/bin/python -u scripts/evaluate.py \
+  --config runs/100brain_contact_finetune_plus20/config.yaml \
+  --checkpoint runs/100brain_contact_finetune_plus20/best.pt \
+  --split val \
+  --all-cases \
+  --full-volume \
+  --foreground-threshold 0.55 \
+  --affinity-threshold 0.4 \
+  --min-instance-size 1500 \
+  --no-save-probability \
+  --output-dir reports/100brain-contact-finetune-plus20-full-val
+```
+
+```bash
+/usr/bin/time -v /home/usr1201/miniconda3/envs/neuron-seg/bin/python -u scripts/evaluate.py \
+  --config runs/100brain_contact_finetune_plus20/config.yaml \
+  --checkpoint runs/100brain_contact_finetune_plus20/best.pt \
+  --split test \
+  --all-cases \
+  --full-volume \
+  --foreground-threshold 0.55 \
+  --affinity-threshold 0.4 \
+  --min-instance-size 1500 \
+  --no-save-probability \
+  --output-dir reports/100brain-contact-finetune-plus20-full-test
+```
+
+Elapsed:
+
+```text
+val:  13:33.98
+test: 13:12.47
+```
+
+### Verification
+
+```bash
+/home/usr1201/miniconda3/envs/neuron-seg/bin/pytest
+```
+
+Result:
+
+```text
+6 passed
+```
+
+## 5. Training Metrics
+
+Patch-level metrics from `history.csv`.
+
+| run | rows | best epoch | best val_loss | best val_fg_f1 | best val_aff_f1 | last epoch | last val_loss | last val_fg_f1 | last val_aff_f1 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| baseline50 | 50 | 42 | 0.364595 | 0.924104 | 0.919796 | 49 | 0.364698 | 0.924605 | 0.919186 |
+| ft20 | 20 | 16 | 0.466087 | 0.925578 | 0.922668 | 19 | 0.466204 | 0.925101 | 0.923129 |
+| plus20 | 20 | 16 | 0.460241 | 0.926547 | 0.923835 | 19 | 0.460464 | 0.926161 | 0.924213 |
+
+Interpretation:
+
+- plus20 improves patch-level `val_loss` compared with ft20: `0.466087 -> 0.460241`.
+- plus20 also improves patch-level foreground/affinity F1 slightly.
+- The improvement is small, so full-volume instance evaluation is required before claiming better segmentation.
+
+## 6. Full-Volume Instance Metrics
+
+Mean metrics over 10 cases per split.
+
+| run | voxel_f1 | P@0.5 | R@0.5 | F1@0.5 | P@0.75 | R@0.75 | F1@0.75 | PQ@0.5 | AJI | pred_count | split | merge |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| val baseline | 0.902543 | 0.760088 | 0.826557 | 0.791107 | 0.516800 | 0.561501 | 0.537665 | 0.628208 | 0.627916 | 100.900000 | 13.500000 | 7.400000 |
+| val threshold_aff035 | 0.904565 | 0.765018 | 0.822299 | 0.791864 | 0.529591 | 0.568948 | 0.548052 | 0.631414 | 0.619127 | 99.700000 | 12.800000 | 7.800000 |
+| val ft20 | 0.906973 | 0.766812 | 0.817841 | 0.790856 | 0.545184 | 0.581095 | 0.562106 | 0.633788 | 0.626828 | 98.900000 | 12.700000 | 7.900000 |
+| val plus20 | 0.908306 | 0.777199 | 0.818761 | 0.796803 | 0.547098 | 0.576258 | 0.560849 | 0.637530 | 0.620380 | 97.700000 | 12.900000 | 8.400000 |
+| test baseline | 0.899991 | 0.735582 | 0.827457 | 0.778001 | 0.532107 | 0.598639 | 0.562833 | 0.623303 | 0.639180 | 102.300000 | 13.400000 | 7.500000 |
+| test threshold_aff035 | 0.902182 | 0.739376 | 0.818685 | 0.776114 | 0.532715 | 0.589766 | 0.559160 | 0.622131 | 0.617936 | 100.700000 | 12.900000 | 8.000000 |
+| test ft20 | 0.905014 | 0.732039 | 0.800963 | 0.764082 | 0.542377 | 0.594375 | 0.566544 | 0.618910 | 0.609942 | 99.500000 | 13.000000 | 8.500000 |
+| test plus20 | 0.905964 | 0.740075 | 0.803128 | 0.769573 | 0.550117 | 0.597678 | 0.572365 | 0.623965 | 0.605742 | 98.700000 | 12.100000 | 8.600000 |
+
+## 7. Threshold Tuning Results
+
+### Baseline ROI tuning
+
+Best:
+
+```text
+foreground_threshold: 0.6
+affinity_threshold: 0.35
+min_instance_size: 1500
+selection_score: 0.950614
+ROI P@0.5: 0.778973
+ROI R@0.5: 0.645417
+ROI F1@0.5: 0.700693
+ROI PQ@0.5: 0.557888
+ROI AJI: 0.642842
+```
+
+Full-volume effect:
+
+- Validation precision improved: `0.760088 -> 0.765018`.
+- Validation split reduced: `13.5 -> 12.8`.
+- Test precision improved: `0.735582 -> 0.739376`.
+- Test recall and F1@0.5 decreased.
+- This is a precision-biased threshold, not a clear replacement for the baseline.
+
+### Contact-heavy ROI tuning
+
+Best:
+
+```text
+foreground_threshold: 0.55
+affinity_threshold: 0.4
+min_instance_size: 1500
+selection_score: 0.948876
+ROI P@0.5: 0.772905
+ROI R@0.5: 0.645930
+ROI F1@0.5: 0.698532
+ROI PQ@0.5: 0.558647
+ROI AJI: 0.643527
+```
+
+Notes:
+
+- `min_instance_size=1500` stayed best.
+- Larger `min_instance_size` increased precision but killed recall.
+- Fine-tuned threshold chosen for full-volume eval: `fg=0.55`, `affinity=0.4`, `min_size=1500`.
+
+## 8. Observed Problems
+
+### 8.1 Split / over-segmentation is dominant
+
+Visual inspection of `comparison.png` and metrics both show the main failure mode is split:
+
+- predicted instance colors change too often along the same neuron
+- `instance_pred_count` is usually greater than `instance_true_count`
+- split count is consistently higher than merge count
+
+Representative difficult cases:
+
+```text
+output_val_N150_K90_R95_s2026062504
+output_test_N150_K82_R91_s2026063502
+output_test_N150_K87_R93_s2026063507
+```
+
+Example: `output_test_N150_K82_R91_s2026063502`
+
+- ft20: pred `110` vs true `91`, precision `0.673`, F1@0.5 `0.736`
+- plus20: pred `110` vs true `91`, precision `0.673`, F1@0.5 `0.736`
+
+This difficult split-heavy case did not improve with plus20.
+
+### 8.2 Precision/recall tradeoff
+
+Tuning threshold and contact-heavy fine-tuning can reduce predicted instance count and improve precision, but often lowers recall.
+
+Example on test:
+
+- baseline F1@0.5: `0.778001`
+- plus20 F1@0.5: `0.769573`
+- baseline recall@0.5: `0.827457`
+- plus20 recall@0.5: `0.803128`
+- baseline precision@0.5: `0.735582`
+- plus20 precision@0.5: `0.740075`
+
+### 8.3 High-IoU metric improves more than F1@0.5
+
+plus20 improves high-IoU matching:
+
+- test F1@0.75: `0.562833 -> 0.572365`
+
+This suggests some matched instances are cleaner, but object-level coverage/recall still suffers.
+
+### 8.4 AJI worsened in fine-tune runs
+
+Test AJI:
+
+- baseline: `0.639180`
+- ft20: `0.609942`
+- plus20: `0.605742`
+
+AJI worsening means the overall instance mask partition/coverage is not better, even when PQ or high-IoU F1 improves.
+
+### 8.5 Continuing training alone is not enough
+
+plus20 improved ft20, but did not solve the key split-heavy failures. This indicates the issue is not simply undertraining.
+
+## 9. 已嘗試的解法
+
+### 9.1 Full-volume baseline evaluation
+
+Established baseline on 100 synthetic brains with train/val/test split.
+
+Outcome:
+
+- baseline is strong enough for a first professor report
+- test F1@0.5 around `0.778`
+- voxel F1 around `0.900`
+
+### 9.2 Threshold tuning
+
+Tried broader threshold grid:
+
+- foreground thresholds: `0.55, 0.6, 0.65, 0.7`
+- affinity thresholds: `0.15, 0.2, 0.25, 0.3, 0.35, 0.4`
+- min sizes: `1500, 3000, 5000, 8000`
+
+Outcome:
+
+- `affinity=0.35` improved precision slightly.
+- Larger min size was too aggressive and reduced recall substantially.
+- Threshold tuning alone cannot solve split-heavy cases.
+
+### 9.3 Contact-heavy sampling and loss weighting
+
+Changed:
+
+- `contact_probability`: `0.30 -> 0.45`
+- `foreground_probability`: `0.55 -> 0.45`
+- `train_samples_per_epoch`: `1600 -> 2400`
+- `affinity_negative_weight`: `2.0 -> 1.5`
+- `affinity_bce_weight`: `1.0 -> 1.2`
+- `affinity_dice_weight`: `0.5 -> 1.0`
+- learning rate lowered to `0.0001`
+- initialized from baseline best checkpoint
+
+Outcome:
+
+- validation precision/high-IoU improved
+- test F1@0.5 worsened for ft20
+- plus20 recovered part of the loss and improved split count, but still did not beat baseline F1@0.5/AJI
+
+### 9.4 Added init checkpoint support
+
+Changed `scripts/train.py`:
+
+- added `--init-checkpoint`
+- disallow using `resume` and `init_checkpoint` together
+- `init_checkpoint` loads only model weights
+
+Commit:
+
+```text
+10654fc Add contact-heavy fine-tuning workflow
+```
+
+## 10. Current Best Interpretation
+
+### Baseline remains best for general F1@0.5 / AJI
+
+On test:
+
+```text
+baseline F1@0.5: 0.778001
+baseline AJI:    0.639180
+```
+
+### Plus20 is best for precision/PQ/high-IoU/split count
+
+On test:
+
+```text
+plus20 precision@0.5: 0.740075
+plus20 F1@0.75:      0.572365
+plus20 PQ@0.5:       0.623965
+plus20 split count:  12.1
+```
+
+Compared with baseline:
+
+```text
+precision@0.5: 0.735582 -> 0.740075
+F1@0.75:       0.562833 -> 0.572365
+PQ@0.5:        0.623303 -> 0.623965
+split count:   13.4 -> 12.1
+```
+
+Tradeoff:
+
+```text
+recall@0.5: 0.827457 -> 0.803128
+F1@0.5:     0.778001 -> 0.769573
+AJI:        0.639180 -> 0.605742
+merge:      7.5 -> 8.6
+```
+
+Recommended wording for professor:
+
+```text
+多 fine-tune 20 epoch 後，contact-heavy 版本比前一版穩定，
+precision、PQ、高 IoU matching 和 split count 有改善。
+但相對原始 baseline，F1@0.5 和 AJI 仍沒有超過 baseline，
+表示目前主要瓶頸仍是接觸區域 instance 分離，而不是單純訓練不足。
+```
+
+## 11. 下一步建議
+
+### 11.1 Add explicit boundary/contact supervision
+
+Current affinity-only setup may not give enough direct pressure at contact boundaries.
+
+Suggested options:
+
+- add boundary/contact voxel target as an extra output head
+- give contact boundary voxels higher loss weight
+- derive boundary labels from instance labels by local neighbor disagreement
+
+Goal:
+
+- reduce split/merge ambiguity at touching neurites
+- improve hard cases such as `output_test_N150_K82_R91_s2026063502`
+
+### 11.2 Tune postprocessing around plus20
+
+plus20 was evaluated with fixed threshold from ft20 ROI tuning:
+
+```text
+fg=0.55
+affinity=0.4
+min_size=1500
+```
+
+Next command should run threshold tuning specifically for plus20:
+
+```bash
+/usr/bin/time -v /home/usr1201/miniconda3/envs/neuron-seg/bin/python -u scripts/tune_postprocessing.py \
+  --config runs/100brain_contact_finetune_plus20/config.yaml \
+  --checkpoint runs/100brain_contact_finetune_plus20/best.pt \
+  --all-cases \
+  --foreground-thresholds 0.5,0.55,0.6,0.65 \
+  --affinity-thresholds 0.3,0.35,0.4,0.45,0.5 \
+  --min-instance-sizes 1000,1500,2000,3000 \
+  --output-dir reports/100brain-contact-finetune-plus20-val-roi-tuning
+```
+
+Then rerun full-volume val/test only for the best threshold.
+
+### 11.3 Case-level error report
+
+Create a report ranking cases by:
+
+- low precision
+- high split count
+- high merge count
+- low AJI
+
+Compare baseline vs plus20 case-by-case. This will show whether plus20 helps a subset of cases or just shifts the tradeoff.
+
+### 11.4 Try a less aggressive contact fine-tune
+
+Current contact-heavy setup may lower recall and AJI.
+
+Try a middle setting:
+
+```yaml
+contact_probability: 0.38
+foreground_probability: 0.50
+affinity_negative_weight: 1.7
+affinity_bce_weight: 1.1
+affinity_dice_weight: 0.8
+learning_rate: 0.00005
+```
+
+Goal:
+
+- preserve baseline recall/AJI
+- keep plus20 precision/high-IoU gains
+
+### 11.5 Do not rely only on patch-level validation
+
+Patch-level `val_loss` and foreground/affinity F1 improved from ft20 to plus20, but full-volume instance metrics showed mixed results.
+
+Use full-volume instance metrics as the final decision criterion.
+
+## 12. Current Files To Keep
+
+Training outputs:
+
+```text
+runs/100brain
+runs/100brain_contact_finetune
+runs/100brain_contact_finetune_plus20
+```
+
+Reports:
+
+```text
+reports/100brain-full-val
+reports/100brain-full-test
+reports/100brain-full-val-aff035
+reports/100brain-full-test-aff035
+reports/100brain-contact-finetune-val-roi-tuning
+reports/100brain-contact-finetune-full-val
+reports/100brain-contact-finetune-full-test
+reports/100brain-contact-finetune-plus20-full-val
+reports/100brain-contact-finetune-plus20-full-test
+```
+
+Code/config commit:
+
+```text
+10654fc Add contact-heavy fine-tuning workflow
+```
+
+## 13. Boundary/Contact Supervision 版本（已實作）
+
+實作 §11.1 提出的方向，作為對 split-dominant 失敗模式的主要對策。分支
+`feature/boundary-contact-supervision`。
+
+### 13.1 設計
+
+三個互相配合的機制，全部由 `labels` 即時推導，不需重建 cache：
+
+1. **第 5 個輸出 head：contact-boundary**。target = 前景且 6-鄰接到另一顆 neuron 的 voxel
+   （`make_contact_targets` 由鄰居 label 不一致推導）。multi-task 訊號強化接觸面特徵。
+2. **contact-edge 加權 affinity loss**（`affinity_contact_weight`）。對跨不同 instance 的
+   affinity 邊（目標=0 的關鍵邊）加權，直接施壓在接觸面切開、內部不要切。
+3. **boundary-gated agglomeration**（推論）。邊只有在 `affinity < affinity_threshold` 且
+   `max(boundary 兩端) >= boundary_threshold` 時才切。neuron 內部無 boundary → 不切 →
+   壓低 split；真實接觸面 boundary 高 → 仍切 → 不犧牲 merge。`boundary_threshold` 為旋鈕。
+
+向後相容：以 `model.predict_boundary` 與 `config.get(...)` 預設值閘控，4-channel 舊
+config/checkpoint 不受影響。
+
+### 13.2 改動檔案
+
+```text
+src/neuron_seg/model.py        predict_boundary -> 5 channel head, self.out_channels
+src/neuron_seg/losses.py       make_contact_targets, contact 加權, boundary BCE+Dice, LossResult
+src/neuron_seg/metrics.py      affinity slice 1:4, optional boundary_counts
+src/neuron_seg/inference.py    動態 channel 數, affinities_to_instances boundary gating
+scripts/train.py               boundary loss/metrics 記錄, init_checkpoint 形狀相容部分載入
+scripts/evaluate.py            --boundary-gating/--boundary-threshold, affinity slice 1:4
+scripts/tune_postprocessing.py --boundary-thresholds grid, --boundary-gating
+scripts/plot_training.py       boundary F1 panel
+configs/100brain_boundary.yaml          正式設定（60 epoch, predict_boundary）
+configs/100brain_boundary_smoke.yaml    smoke 設定
+scripts/run_boundary_experiment.sh      端到端腳本
+tests/test_pipeline.py                  4 個新測試（共 10 passed）
+```
+
+### 13.3 設定要點（`configs/100brain_boundary.yaml`）
+
+```yaml
+model:
+  predict_boundary: true
+loss:
+  affinity_contact_weight: 3.0
+  boundary_pos_weight: 8.0
+  boundary_bce_weight: 1.0
+  boundary_dice_weight: 1.0
+data:
+  contact_probability: 0.40   # 比 0.45 溫和, 保 recall
+  foreground_probability: 0.45
+inference:
+  boundary_threshold: 0.5
+  use_boundary_gating: true
+```
+
+從頭訓練 60 epoch（與 baseline 同條件好比較）。亦可加
+`init_checkpoint: runs/100brain/best.pt` 暖啟動 backbone（head 重新初始化，已驗證
+load 64 / skip head.weight,head.bias）。
+
+### 13.4 已驗證
+
+```text
+pytest: 10 passed
+smoke 訓練 (1 epoch, base_channels=8): history.csv 含 boundary_* 欄位, 正常收斂
+tune_postprocessing --boundary-gating on: boundary_threshold 進入 grid, best_thresholds.json 正常
+evaluate --boundary-gating on/off: 正常切換, metrics 記錄 boundary_gating/boundary_threshold
+4-channel baseline 仍可評估 (向後相容)
+```
+
+### 13.5 執行
+
+```bash
+bash scripts/run_boundary_experiment.sh
+```
+
+### 13.6 下一步判讀
+
+- 以 §6 的 full-volume instance metrics（特別是 F1@0.5、AJI、split count）為最終判準。
+- 比較 gating on vs off ablation，確認 split count 是否確實下降而 merge 不爆。
+- 若 boundary head F1 偏低，先調 `boundary_pos_weight`；若 over-merge，提高 `boundary_threshold`。
+

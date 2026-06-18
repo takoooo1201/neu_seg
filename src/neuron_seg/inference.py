@@ -35,7 +35,12 @@ def sliding_window_predict(
     device: torch.device,
     amp: bool,
 ) -> np.ndarray:
-    """Return sigmoid probabilities with shape (4, z, y, x)."""
+    """Return sigmoid probabilities with shape (C, z, y, x).
+
+    ``C`` is the model's output channel count: 4 for the affinity-only model
+    (foreground + 3 affinities) or 5 when a contact-boundary head is present.
+    """
+    out_channels = int(getattr(model, "out_channels", 4))
     original_shape = image.shape
     pad_width = tuple((0, max(patch - size, 0)) for size, patch in zip(image.shape, patch_size))
     if any(width[1] for width in pad_width):
@@ -47,7 +52,7 @@ def sliding_window_predict(
     ]
     locations = list(product(*starts))
     weight = _gaussian_weight(patch_size)
-    probability_sum = np.zeros((4, *image.shape), dtype=np.float32)
+    probability_sum = np.zeros((out_channels, *image.shape), dtype=np.float32)
     weight_sum = np.zeros(image.shape, dtype=np.float32)
 
     model.eval()
@@ -98,7 +103,17 @@ def affinities_to_instances(
     foreground_threshold: float,
     affinity_threshold: float,
     min_instance_size: int,
+    boundary_probability: np.ndarray | None = None,
+    boundary_threshold: float = 0.5,
 ) -> np.ndarray:
+    """Reconstruct instances by agglomerating high-affinity foreground voxels.
+
+    When ``boundary_probability`` is provided, low-affinity edges are only cut
+    where a contact boundary is also predicted: an edge is connected when its
+    affinity is high *or* neither endpoint looks like a contact boundary. This
+    suppresses spurious splits inside a single neuron while still cutting at
+    genuine touching faces.
+    """
     foreground = foreground_probability >= foreground_threshold
     foreground_flat = np.flatnonzero(foreground)
     number_of_nodes = len(foreground_flat)
@@ -110,31 +125,28 @@ def affinities_to_instances(
 
     rows: list[np.ndarray] = []
     columns: list[np.ndarray] = []
-    edge_specs = (
-        (
-            foreground[:-1],
-            foreground[1:],
-            affinity_probability[0, :-1],
-            node_map[:-1],
-            node_map[1:],
-        ),
-        (
-            foreground[:, :-1],
-            foreground[:, 1:],
-            affinity_probability[1, :, :-1],
-            node_map[:, :-1],
-            node_map[:, 1:],
-        ),
-        (
-            foreground[:, :, :-1],
-            foreground[:, :, 1:],
-            affinity_probability[2, :, :, :-1],
-            node_map[:, :, :-1],
-            node_map[:, :, 1:],
-        ),
+    edge_axes = (
+        (np.s_[:-1, :, :], np.s_[1:, :, :], 0),
+        (np.s_[:, :-1, :], np.s_[:, 1:, :], 1),
+        (np.s_[:, :, :-1], np.s_[:, :, 1:], 2),
     )
-    for first_fg, second_fg, affinity, first_node, second_node in edge_specs:
-        connected = first_fg & second_fg & (affinity >= affinity_threshold)
+    for first_slice, second_slice, axis in edge_axes:
+        first_fg = foreground[first_slice]
+        second_fg = foreground[second_slice]
+        affinity = affinity_probability[axis][first_slice]
+        first_node = node_map[first_slice]
+        second_node = node_map[second_slice]
+        connect = affinity >= affinity_threshold
+        if boundary_probability is not None:
+            no_boundary = (
+                np.maximum(
+                    boundary_probability[first_slice],
+                    boundary_probability[second_slice],
+                )
+                < boundary_threshold
+            )
+            connect = connect | no_boundary
+        connected = first_fg & second_fg & connect
         rows.append(first_node[connected])
         columns.append(second_node[connected])
 

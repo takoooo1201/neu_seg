@@ -55,11 +55,25 @@ class UpBlock(nn.Module):
 
 
 class AffinityUNet3D(nn.Module):
-    """Predict foreground plus same-instance affinities in +z, +y and +x."""
+    """Predict foreground, same-instance affinities in +z/+y/+x and an
+    optional contact-boundary channel.
 
-    def __init__(self, base_channels: int = 16, dropout: float = 0.1) -> None:
+    Output channel layout:
+        0      foreground probability
+        1:4    same-instance affinity for +z, +y, +x
+        4      contact-boundary probability (only when ``predict_boundary``)
+    """
+
+    def __init__(
+        self,
+        base_channels: int = 16,
+        dropout: float = 0.1,
+        predict_boundary: bool = False,
+    ) -> None:
         super().__init__()
         c = base_channels
+        self.predict_boundary = predict_boundary
+        self.out_channels = 5 if predict_boundary else 4
         self.stem = ResidualBlock(1, c)
         self.down1 = DownBlock(c, 2 * c)
         self.down2 = DownBlock(2 * c, 4 * c)
@@ -71,7 +85,7 @@ class AffinityUNet3D(nn.Module):
         self.up2 = UpBlock(8 * c, 4 * c, 4 * c)
         self.up1 = UpBlock(4 * c, 2 * c, 2 * c)
         self.up0 = UpBlock(2 * c, c, c)
-        self.head = nn.Conv3d(c, 4, 1)
+        self.head = nn.Conv3d(c, self.out_channels, 1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x0 = self.stem(x)

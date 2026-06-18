@@ -28,6 +28,24 @@ PQ、AJI、split 和 merge errors。
 還原 neuron instances。Affinity supervision 可以直接學習在接觸面切開不同 neuron，
 比單純 semantic segmentation 後再做 connected components 更符合此資料特性。
 
+### Contact-boundary supervision（可選）
+
+針對主要錯誤是 **split / over-segmentation**、瓶頸在接觸面的問題，提供一個強化版模型
+（`model.predict_boundary: true`），在 affinity 之外多三個機制：
+
+1. **第 5 個輸出 head：contact-boundary**。監督「前景且 6-鄰接到另一顆 neuron」的接觸面
+   voxel（由 instance label 鄰居不一致即時推導，不需重建 cache）。這個 multi-task 訊號
+   逼共用 encoder 在接觸面學出更乾淨的特徵。
+2. **contact-edge 加權 affinity loss**（`loss.affinity_contact_weight`）。對「跨不同 neuron
+   的接觸邊」（affinity 目標=0 的關鍵邊）加權，加大「該切的切、不該切的不要切」的壓力。
+3. **boundary-gated agglomeration**（推論，`inference.use_boundary_gating: true`）。一條邊只有在
+   `affinity 低` **且** `該處 boundary 機率 ≥ boundary_threshold` 時才切開；neuron 內部沒有
+   boundary，即使 affinity 偶爾下掉也不切 → 直接壓低 split，真實接觸面仍會切 → 不犧牲 merge。
+   `boundary_threshold` 即此 precision/recall 旋鈕，可用 `tune_postprocessing.py` 掃描。
+
+此版本完全向後相容：4-channel 的舊 config / checkpoint 照常運作。`train.py --init-checkpoint`
+會做形狀相容的部分載入，可用 baseline best checkpoint 暖啟動 backbone（只有新的 head 重新初始化）。
+
 資料切分由 SynthesizeBrain 在**原始 FlyCircuit neuron identity** 層級完成：
 
 - 同一原始 neuron 的所有衍生 volume 只能屬於 train、validation、test 其中之一。
@@ -190,6 +208,34 @@ python scripts/evaluate.py \
 
 `--no-save-probability` 仍會輸出 `prediction_labels.nii.gz` 和 `comparison.png`，
 但不儲存大型 foreground probability volume。
+
+### 4. Contact-boundary 模型（端到端腳本）
+
+完整流程（訓練 → 訓練曲線 → validation ROI 掃 threshold（含 boundary_threshold）→
+完整 val/test 評估 → boundary-gating on/off ablation）已封裝成單一腳本：
+
+```bash
+bash scripts/run_boundary_experiment.sh
+```
+
+腳本使用 `configs/100brain_boundary.yaml`（60 epochs、`predict_boundary: true`），輸出在
+`runs/100brain_boundary/` 與 `reports/100brain-boundary/`。閾值只在 validation ROI 選定後
+才套用到完整 val/test volume，test split 只評估一次。
+
+手動跑訓練：
+
+```bash
+python scripts/train.py --config configs/100brain_boundary.yaml
+```
+
+先用 smoke config 確認 5-channel pipeline 能完整跑完：
+
+```bash
+python scripts/train.py --config configs/100brain_boundary_smoke.yaml
+```
+
+評估時用 `--boundary-gating on/off` 切換 boundary-gated agglomeration，
+`--boundary-threshold` 覆寫閾值。
 
 ## 輸出
 

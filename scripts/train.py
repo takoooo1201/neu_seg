@@ -64,6 +64,7 @@ def run_epoch(
     scheduler: torch.optim.lr_scheduler.LRScheduler | None,
     grad_clip_norm: float,
     description: str,
+    track_boundary: bool = False,
 ) -> dict[str, float]:
     training = optimizer is not None
     model.train(training)
@@ -73,9 +74,12 @@ def run_epoch(
         "foreground_dice_loss": 0.0,
         "affinity_bce_loss": 0.0,
         "affinity_dice_loss": 0.0,
+        "boundary_bce_loss": 0.0,
+        "boundary_dice_loss": 0.0,
     }
     foreground_counts = BinaryCounts()
     affinity_counts = BinaryCounts()
+    boundary_counts = BinaryCounts() if track_boundary else None
     batches = 0
 
     context = torch.enable_grad if training else torch.no_grad
@@ -102,19 +106,47 @@ def run_epoch(
                     scheduler.step()
 
             update_batch_counts(
-                logits.detach(), labels, foreground_counts, affinity_counts
+                logits.detach(),
+                labels,
+                foreground_counts,
+                affinity_counts,
+                boundary_counts,
             )
             totals["loss"] += float(loss.total.detach())
             totals["foreground_bce_loss"] += float(loss.foreground_bce.detach())
             totals["foreground_dice_loss"] += float(loss.foreground_dice.detach())
             totals["affinity_bce_loss"] += float(loss.affinity_bce.detach())
             totals["affinity_dice_loss"] += float(loss.affinity_dice.detach())
+            totals["boundary_bce_loss"] += float(loss.boundary_bce.detach())
+            totals["boundary_dice_loss"] += float(loss.boundary_dice.detach())
             batches += 1
 
     metrics = {key: value / max(batches, 1) for key, value in totals.items()}
     metrics.update(foreground_counts.as_metrics(prefix="foreground_"))
     metrics.update(affinity_counts.as_metrics(prefix="affinity_"))
+    if boundary_counts is not None:
+        metrics.update(boundary_counts.as_metrics(prefix="boundary_"))
     return metrics
+
+
+def load_compatible_weights(
+    model: torch.nn.Module, state: dict[str, torch.Tensor]
+) -> tuple[int, list[str]]:
+    """Load only parameters whose name and shape match the model.
+
+    Lets a contact-boundary model (5 output channels) warm-start its shared
+    backbone from an affinity-only checkpoint (4 channels); the mismatched
+    output head is left randomly initialised.
+    """
+    model_state = model.state_dict()
+    compatible = {
+        key: value
+        for key, value in state.items()
+        if key in model_state and value.shape == model_state[key].shape
+    }
+    skipped = sorted(set(model_state) - set(compatible))
+    model.load_state_dict(compatible, strict=False)
+    return len(compatible), skipped
 
 
 def save_checkpoint(
@@ -200,6 +232,7 @@ def main() -> None:
     )
 
     model = AffinityUNet3D(**config["model"]).to(device)
+    track_boundary = bool(config["model"].get("predict_boundary", False))
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=float(config["training"]["learning_rate"]),
@@ -237,7 +270,16 @@ def main() -> None:
         checkpoint = torch.load(
             init_checkpoint, map_location=device, weights_only=False
         )
-        model.load_state_dict(checkpoint["model"])
+        loaded, skipped = load_compatible_weights(model, checkpoint["model"])
+        print(
+            json.dumps(
+                {
+                    "init_checkpoint": str(init_checkpoint),
+                    "loaded_tensors": loaded,
+                    "skipped_tensors": skipped,
+                }
+            )
+        )
     if resume:
         checkpoint = torch.load(resume, map_location=device, weights_only=False)
         model.load_state_dict(checkpoint["model"])
@@ -262,6 +304,7 @@ def main() -> None:
             scheduler,
             float(config["training"]["grad_clip_norm"]),
             f"Train {epoch + 1}",
+            track_boundary=track_boundary,
         )
         val_metrics = run_epoch(
             model,
@@ -273,6 +316,7 @@ def main() -> None:
             None,
             float(config["training"]["grad_clip_norm"]),
             f"Val {epoch + 1}",
+            track_boundary=track_boundary,
         )
         row = {
             "epoch": epoch,

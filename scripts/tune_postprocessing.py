@@ -86,6 +86,10 @@ def main() -> None:
     parser.add_argument(
         "--min-instance-sizes", type=int_list, default=[30, 100, 300]
     )
+    parser.add_argument(
+        "--boundary-thresholds", type=float_list, default=[0.5]
+    )
+    parser.add_argument("--boundary-gating", choices=["on", "off"])
     args = parser.parse_args()
 
     config = load_config(args.config)
@@ -102,12 +106,21 @@ def main() -> None:
     checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
     model.load_state_dict(checkpoint["model"])
 
+    has_boundary = int(getattr(model, "out_channels", 4)) >= 5
+    if args.boundary_gating is not None:
+        gating_enabled = args.boundary_gating == "on"
+    else:
+        gating_enabled = bool(config["inference"].get("use_boundary_gating", False))
+    use_boundary = has_boundary and gating_enabled
+    boundary_thresholds = args.boundary_thresholds if use_boundary else [None]
+
     rows = []
     combinations = list(
         product(
             args.foreground_thresholds,
             args.affinity_thresholds,
             args.min_instance_sizes,
+            boundary_thresholds,
         )
     )
     for case in tqdm(cases, desc="Validation cases"):
@@ -129,15 +142,26 @@ def main() -> None:
             device=device,
             amp=bool(config["training"]["amp"]),
         )
-        for foreground_threshold, affinity_threshold, min_instance_size in tqdm(
+        for (
+            foreground_threshold,
+            affinity_threshold,
+            min_instance_size,
+            boundary_threshold,
+        ) in tqdm(
             combinations, desc=f"Threshold search {case.case_id}", leave=False
         ):
             prediction = affinities_to_instances(
                 probability[0],
-                probability[1:],
+                probability[1:4],
                 foreground_threshold=foreground_threshold,
                 affinity_threshold=affinity_threshold,
                 min_instance_size=min_instance_size,
+                boundary_probability=(
+                    probability[4] if boundary_threshold is not None else None
+                ),
+                boundary_threshold=(
+                    boundary_threshold if boundary_threshold is not None else 0.5
+                ),
             )
             metrics = semantic_metrics(prediction > 0, truth_roi > 0)
             metrics.update(instance_metrics(prediction, truth_roi, iou_threshold=0.5))
@@ -149,6 +173,11 @@ def main() -> None:
                     "foreground_threshold": foreground_threshold,
                     "affinity_threshold": affinity_threshold,
                     "min_instance_size": min_instance_size,
+                    "boundary_threshold": (
+                        float(boundary_threshold)
+                        if boundary_threshold is not None
+                        else -1.0
+                    ),
                 }
             )
             add_selection_score(metrics)
@@ -163,6 +192,7 @@ def main() -> None:
         "foreground_threshold",
         "affinity_threshold",
         "min_instance_size",
+        "boundary_threshold",
     ]
     metric_columns = [
         column

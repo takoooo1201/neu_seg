@@ -36,6 +36,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--foreground-threshold", type=float)
     parser.add_argument("--affinity-threshold", type=float)
     parser.add_argument("--min-instance-size", type=int)
+    parser.add_argument("--boundary-threshold", type=float)
+    parser.add_argument("--boundary-gating", choices=["on", "off"])
     parser.add_argument("--no-save-probability", action="store_true")
     return parser.parse_args()
 
@@ -107,6 +109,7 @@ def evaluate_case(
     foreground_threshold: float,
     affinity_threshold: float,
     min_instance_size: int,
+    boundary_threshold: float | None,
     save_probability: bool,
 ) -> dict[str, float | str | list[int]]:
     intensity = np.load(case.intensity_path, mmap_mode="r")
@@ -128,12 +131,16 @@ def evaluate_case(
         device=device,
         amp=bool(config["training"]["amp"]),
     )
+    has_boundary = probability.shape[0] >= 5
+    use_boundary = has_boundary and boundary_threshold is not None
     prediction = affinities_to_instances(
         probability[0],
-        probability[1:],
+        probability[1:4],
         foreground_threshold=foreground_threshold,
         affinity_threshold=affinity_threshold,
         min_instance_size=min_instance_size,
+        boundary_probability=probability[4] if use_boundary else None,
+        boundary_threshold=boundary_threshold if use_boundary else 0.5,
     )
 
     metrics = semantic_metrics_with_counts(prediction > 0, truth_roi > 0)
@@ -148,6 +155,8 @@ def evaluate_case(
             "foreground_threshold": foreground_threshold,
             "affinity_threshold": affinity_threshold,
             "min_instance_size": min_instance_size,
+            "boundary_gating": use_boundary,
+            "boundary_threshold": float(boundary_threshold) if use_boundary else 0.0,
         }
     )
 
@@ -295,6 +304,19 @@ def main() -> None:
         if args.min_instance_size is not None
         else int(config["inference"]["min_instance_size"])
     )
+    if args.boundary_gating is not None:
+        gating_enabled = args.boundary_gating == "on"
+    else:
+        gating_enabled = bool(config["inference"].get("use_boundary_gating", False))
+    boundary_threshold = (
+        (
+            args.boundary_threshold
+            if args.boundary_threshold is not None
+            else float(config["inference"].get("boundary_threshold", 0.5))
+        )
+        if gating_enabled and int(getattr(model, "out_channels", 4)) >= 5
+        else None
+    )
 
     rows = []
     for case in tqdm(cases, desc=f"Evaluate {args.split}"):
@@ -309,6 +331,7 @@ def main() -> None:
             foreground_threshold=foreground_threshold,
             affinity_threshold=affinity_threshold,
             min_instance_size=min_instance_size,
+            boundary_threshold=boundary_threshold,
             save_probability=not args.no_save_probability,
         )
         rows.append(metrics)
@@ -323,6 +346,8 @@ def main() -> None:
             "foreground_threshold": foreground_threshold,
             "affinity_threshold": affinity_threshold,
             "min_instance_size": min_instance_size,
+            "boundary_gating": boundary_threshold is not None,
+            "boundary_threshold": boundary_threshold,
         }
     )
     (args.output_dir / "summary.json").write_text(

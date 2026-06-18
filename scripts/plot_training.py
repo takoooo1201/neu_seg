@@ -19,7 +19,11 @@ def main() -> None:
 
     history = pd.read_csv(args.history)
     epoch = history["epoch"] + 1
-    figure, axes = plt.subplots(1, 3, figsize=(15, 4.5), constrained_layout=True)
+    has_boundary = "train_boundary_f1" in history.columns
+    panel_count = 4 if has_boundary else 3
+    figure, axes = plt.subplots(
+        1, panel_count, figsize=(5 * panel_count, 4.5), constrained_layout=True
+    )
     axes[0].plot(epoch, history["train_loss"], label="train")
     axes[0].plot(epoch, history["val_loss"], label="validation")
     axes[0].set_title("Total loss")
@@ -34,6 +38,12 @@ def main() -> None:
     axes[2].set_title("Affinity F1")
     axes[2].set_ylim(0, 1)
     axes[2].legend()
+    if has_boundary:
+        axes[3].plot(epoch, history["train_boundary_f1"], label="train")
+        axes[3].plot(epoch, history["val_boundary_f1"], label="validation")
+        axes[3].set_title("Contact-boundary F1")
+        axes[3].set_ylim(0, 1)
+        axes[3].legend()
     for axis in axes:
         axis.set_xlabel("epoch")
         axis.grid(alpha=0.25)

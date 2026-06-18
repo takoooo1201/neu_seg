@@ -1,0 +1,48 @@
+seed: 44
+
+data:
+  cache_dir: cache/leakage_safe_1_20000
+  patch_size: [64, 64, 64]
+  train_samples_per_epoch: 80
+  val_samples_per_epoch: 20
+  foreground_probability: 0.45
+  contact_probability: 0.40
+  num_workers: 0
+
+model:
+  base_channels: 8
+  dropout: 0.0
+  predict_boundary: true
+
+loss:
+  foreground_pos_weight: 4.0
+  affinity_negative_weight: 2.0
+  foreground_bce_weight: 1.0
+  foreground_dice_weight: 1.0
+  affinity_bce_weight: 1.0
+  affinity_dice_weight: 0.5
+  affinity_contact_weight: 3.0
+  boundary_pos_weight: 8.0
+  boundary_bce_weight: 1.0
+  boundary_dice_weight: 1.0
+
+training:
+  epochs: 1
+  batch_size: 2
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  amp: true
+  grad_clip_norm: 5.0
+  output_dir: runs/100brain_boundary_smoke
+  resume: null
+
+inference:
+  patch_size: [64, 64, 64]
+  overlap: 0.5
+  batch_size: 2
+  foreground_threshold: 0.5
+  affinity_threshold: 0.4
+  min_instance_size: 1500
+  boundary_threshold: 0.5
+  use_boundary_gating: true
+  roi_size: [96, 128, 128]

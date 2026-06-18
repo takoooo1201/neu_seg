@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from neuron_seg.losses import make_affinity_targets
+from neuron_seg.losses import make_affinity_targets, make_contact_targets
 
 
 @dataclass
@@ -48,13 +48,18 @@ def update_batch_counts(
     labels: torch.Tensor,
     foreground_counts: BinaryCounts,
     affinity_counts: BinaryCounts,
+    boundary_counts: BinaryCounts | None = None,
     threshold: float = 0.5,
 ) -> None:
     foreground, affinities, valid = make_affinity_targets(labels)
     foreground_prediction = torch.sigmoid(logits[:, :1]) >= threshold
-    affinity_prediction = torch.sigmoid(logits[:, 1:]) >= threshold
+    affinity_prediction = torch.sigmoid(logits[:, 1:4]) >= threshold
     foreground_counts.update(foreground_prediction, foreground)
     affinity_counts.update(affinity_prediction[valid], affinities[valid])
+    if boundary_counts is not None and logits.shape[1] >= 5:
+        boundary_target, _ = make_contact_targets(labels)
+        boundary_prediction = torch.sigmoid(logits[:, 4:5]) >= threshold
+        boundary_counts.update(boundary_prediction, boundary_target.bool())
 
 
 def semantic_metrics(prediction: np.ndarray, target: np.ndarray) -> dict[str, float]:

@@ -35,6 +35,54 @@ def make_affinity_targets(
     return foreground, affinities, valid
 
 
+def make_contact_targets(
+    labels: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Create contact-boundary voxel and per-axis contact-edge targets.
+
+    A *contact edge* connects two foreground voxels that belong to different
+    instances (i.e. the touching face between two neurons). A *contact-boundary
+    voxel* is any foreground voxel that participates in at least one contact edge.
+
+    Returns:
+        boundary: ``(B, 1, Z, Y, X)`` float mask of contact-boundary voxels.
+        contact_edges: ``(B, 3, Z, Y, X)`` bool mask of +z/+y/+x contact edges,
+            aligned with :func:`make_affinity_targets` (stored at the "first"
+            voxel of each neighbour pair).
+    """
+    boundary = torch.zeros_like(labels, dtype=torch.bool)
+    contact_edges = torch.zeros(
+        (labels.shape[0], 3, *labels.shape[1:]),
+        dtype=torch.bool,
+        device=labels.device,
+    )
+    axis_specs = (
+        (
+            (slice(None), slice(None, -1)),
+            (slice(None), slice(1, None)),
+            (slice(None), 0, slice(None, -1)),
+        ),
+        (
+            (slice(None), slice(None), slice(None, -1)),
+            (slice(None), slice(None), slice(1, None)),
+            (slice(None), 1, slice(None), slice(None, -1)),
+        ),
+        (
+            (slice(None), slice(None), slice(None), slice(None, -1)),
+            (slice(None), slice(None), slice(None), slice(1, None)),
+            (slice(None), 2, slice(None), slice(None), slice(None, -1)),
+        ),
+    )
+    for first_slice, second_slice, edge_slice in axis_specs:
+        first = labels[first_slice]
+        second = labels[second_slice]
+        contact = (first > 0) & (second > 0) & (first != second)
+        contact_edges[edge_slice] = contact
+        boundary[first_slice] |= contact
+        boundary[second_slice] |= contact
+    return boundary.unsqueeze(1).float(), contact_edges
+
+
 def soft_dice_loss(
     logits: torch.Tensor,
     target: torch.Tensor,
@@ -59,6 +107,8 @@ class LossResult:
     foreground_dice: torch.Tensor
     affinity_bce: torch.Tensor
     affinity_dice: torch.Tensor
+    boundary_bce: torch.Tensor
+    boundary_dice: torch.Tensor
 
 
 class AffinityLoss:
@@ -68,7 +118,7 @@ class AffinityLoss:
     def __call__(self, logits: torch.Tensor, labels: torch.Tensor) -> LossResult:
         foreground, affinities, valid = make_affinity_targets(labels)
         foreground_logits = logits[:, :1]
-        affinity_logits = logits[:, 1:]
+        affinity_logits = logits[:, 1:4]
 
         pos_weight = torch.as_tensor(
             [self.config["foreground_pos_weight"]],
@@ -80,6 +130,13 @@ class AffinityLoss:
         )
         foreground_dice = soft_dice_loss(foreground_logits, foreground)
 
+        contact_weight = float(self.config.get("affinity_contact_weight", 1.0))
+        predict_boundary = logits.shape[1] >= 5
+        boundary_target: torch.Tensor | None = None
+        contact_edges: torch.Tensor | None = None
+        if contact_weight != 1.0 or predict_boundary:
+            boundary_target, contact_edges = make_contact_targets(labels)
+
         affinity_raw = F.binary_cross_entropy_with_logits(
             affinity_logits, affinities, reduction="none"
         )
@@ -88,17 +145,38 @@ class AffinityLoss:
             torch.ones_like(affinity_raw),
             torch.full_like(affinity_raw, self.config["affinity_negative_weight"]),
         )
+        if contact_weight != 1.0:
+            affinity_weights = torch.where(
+                contact_edges, affinity_weights * contact_weight, affinity_weights
+            )
         affinity_weights = affinity_weights * valid
         affinity_bce = (affinity_raw * affinity_weights).sum() / affinity_weights.sum().clamp_min(1)
         affinity_dice = soft_dice_loss(
             affinity_logits, affinities, mask=valid.float()
         )
 
+        if predict_boundary:
+            boundary_logits = logits[:, 4:5]
+            boundary_pos_weight = torch.as_tensor(
+                [self.config.get("boundary_pos_weight", 8.0)],
+                dtype=boundary_logits.dtype,
+                device=boundary_logits.device,
+            )
+            boundary_bce = F.binary_cross_entropy_with_logits(
+                boundary_logits, boundary_target, pos_weight=boundary_pos_weight
+            )
+            boundary_dice = soft_dice_loss(boundary_logits, boundary_target)
+        else:
+            boundary_bce = foreground_bce.new_zeros(())
+            boundary_dice = foreground_bce.new_zeros(())
+
         total = (
             self.config["foreground_bce_weight"] * foreground_bce
             + self.config["foreground_dice_weight"] * foreground_dice
             + self.config["affinity_bce_weight"] * affinity_bce
             + self.config["affinity_dice_weight"] * affinity_dice
+            + float(self.config.get("boundary_bce_weight", 0.0)) * boundary_bce
+            + float(self.config.get("boundary_dice_weight", 0.0)) * boundary_dice
         )
         return LossResult(
             total=total,
@@ -106,5 +184,7 @@ class AffinityLoss:
             foreground_dice=foreground_dice,
             affinity_bce=affinity_bce,
             affinity_dice=affinity_dice,
+            boundary_bce=boundary_bce,
+            boundary_dice=boundary_dice,
         )
 
