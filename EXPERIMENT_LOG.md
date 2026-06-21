@@ -969,3 +969,33 @@ bash scripts/run_boundary_experiment.sh
 contact 加權）的效果，「gate-OFF vs gate-ON」再分離出推論期 gating 的效果，三者各自可歸因。
 每個模型都用自己在 val 選出的最佳閾值評 test（標準做法）。
 
+## 15. boundary_pos_weight=3 過度預測 → 調為 1.0
+
+對齊後的第一次重訓（`boundary_pos_weight=3`）跑到 15~16 epoch 時觀察到：
+
+| 部分 | 狀態 |
+|---|---|
+| backbone | 健康：val_loss 1.72→1.53、fg_f1 0.888→0.915、aff_f1 0.870→0.914（貼 baseline ~0.92） |
+| boundary recall | 釘在 ~0.99–1.0 |
+| boundary precision | 死平在 ~0.0002（15 epoch 零移動） |
+| boundary dice loss | 死平在 ~0.999（輸出近乎均勻，完全沒定位） |
+| boundary f1 | ~0.0005 |
+
+**診斷**：失敗模式從上一版的「全預測負」翻成「全預測正」。平衡 BCE 在 pos_weight=3 下，
+正樣本項佔 loss 的 3/4，模型靠「到處猜正」就能壓低 BCE（recall 拉滿），不需要定位 →
+Dice 拿不到梯度。這是該 pos_weight 的 loss 最佳解，多跑 epoch 不會好。
+
+佐證：affinity head 已達 f1 0.91（每個 voxel 判斷鄰居是否同 instance，接觸面 = affinity 0），
+**接觸定位的特徵早已存在**，boundary head 幾乎是其簡單函數，純粹被 pos_weight=3 壓垮。
+
+**修正**：`boundary_pos_weight 3.0 -> 1.0`（只動這一個權重）。
+
+- pos_weight=1 時正樣本仍佔 BCE 50%（相對 ~2% 自然頻率 = ~25× 加權），訊號足夠且不過度。
+- 兩個極端（全正 / 全負）在平衡 loss 下被等量懲罰 → 逼模型真正定位。
+- 略偏精準，正合 gating 需求（neuron 內部要正確判定「無 boundary」才不會亂切）。
+- 操作點由 inference 的 `boundary_threshold` 掃描決定，不靠 loss 硬調。
+
+其餘權重不動（backbone/affinity 已驗證健康，且需與 baseline 可比）。判讀：重訓 ~15 分鐘後
+先看 `val_boundary_precision` 是否離開 0.0002 地板、`val_boundary_dice_loss` 是否開始下降
+（= 真的在定位），再決定是否需要進一步（例如把 boundary target 膨脹 1 voxel 讓薄接觸面更好學）。
+

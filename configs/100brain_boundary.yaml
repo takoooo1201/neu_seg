@@ -25,12 +25,18 @@ loss:
   affinity_bce_weight: 1.0
   affinity_dice_weight: 0.5
   affinity_contact_weight: 3.0
-  # boundary_pos_weight is now the positive/negative emphasis ratio of the
-  # density-balanced boundary BCE (class means are combined as
-  # pos_weight*mean_pos + mean_neg, normalised by pos_weight + 1). 3.0 keeps the
-  # rare contact voxels learnable without over-predicting boundaries (which
-  # would make the gate cut too aggressively and re-introduce splits).
-  boundary_pos_weight: 3.0
+  # boundary_pos_weight is the positive/negative emphasis ratio of the
+  # density-balanced boundary BCE (class means combined as
+  # pos_weight*mean_pos + mean_neg, normalised by pos_weight + 1). At
+  # pos_weight=1 the rare contact voxels already carry 50% of the BCE (a ~25x
+  # up-weight vs their ~2% natural rate), which is ample signal. pos_weight=3
+  # over-emphasised positives: over 15 epochs the head collapsed to predicting
+  # boundary almost everywhere (val precision ~0.0002, recall ~1.0, Dice flat
+  # ~1.0 = no localisation). 1.0 is the balanced midpoint and biases slightly
+  # toward precision, which is what gating needs (correctly say "no boundary"
+  # inside a neuron). The operating point is then chosen by boundary_threshold
+  # tuning at inference.
+  boundary_pos_weight: 1.0
   boundary_bce_weight: 1.0
   boundary_dice_weight: 1.0
 
