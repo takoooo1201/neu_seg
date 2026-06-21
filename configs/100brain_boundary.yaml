@@ -1,12 +1,15 @@
 seed: 44
 
 data:
+  # Sampling and training budget are kept identical to configs/100brain.yaml
+  # (the baseline) so any difference is attributable to the boundary/contact
+  # supervision, not to more or differently-sampled training.
   cache_dir: cache/leakage_safe_1_20000
   patch_size: [96, 96, 96]
-  train_samples_per_epoch: 2000
+  train_samples_per_epoch: 1600
   val_samples_per_epoch: 400
-  foreground_probability: 0.45
-  contact_probability: 0.40
+  foreground_probability: 0.55
+  contact_probability: 0.30
   num_workers: 4
 
 model:
@@ -32,7 +35,7 @@ loss:
   boundary_dice_weight: 1.0
 
 training:
-  epochs: 60
+  epochs: 50
   batch_size: 2
   learning_rate: 0.0003
   weight_decay: 0.0001

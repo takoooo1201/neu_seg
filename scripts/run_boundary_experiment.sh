@@ -16,9 +16,9 @@
 # Usage:
 #   bash scripts/run_boundary_experiment.sh
 #
-# Compute note: training is ~60 epochs at 2000 patches/epoch; full-volume
-# evaluation processes all 10 brains per split. Adjust EPOCHS / grids below if
-# you want a quicker pass.
+# Compute note: training budget matches the baseline (50 epochs at 1600
+# patches/epoch); full-volume evaluation processes all 10 brains per split.
+# Adjust EPOCHS / grids below if you want a quicker pass.
 set -euo pipefail
 
 PYTHON="${PYTHON:-/home/usr1201/miniconda3/envs/neuron-seg/bin/python}"

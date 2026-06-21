@@ -945,3 +945,27 @@ bash scripts/run_boundary_experiment.sh
 （例如 >0.3）再看 full-volume；boundary head 有效後，gating on/off ablation 與
 `boundary_threshold` tuning 才有意義。
 
+### 14.5 對齊 baseline 以利公平比較
+
+第一次 boundary run 的訓練預算與取樣和 baseline 不同（60×2000 vs 50×1600 ≈ 1.5×
+訓練量；fg/contact 取樣 0.45/0.40 vs 0.55/0.30），贏了也會被質疑「只是訓練更久」。
+重訓前把這些**對齊回 `configs/100brain.yaml`**，只保留 boundary 方法本身的差異：
+
+| 項目 | baseline | boundary（對齊後） |
+|---|---|---|
+| epochs | 50 | 50 |
+| train_samples_per_epoch | 1600 | 1600 |
+| foreground_probability | 0.55 | 0.55 |
+| contact_probability | 0.30 | 0.30 |
+| base_channels / dropout | 16 / 0.1 | 16 / 0.1 |
+| learning_rate / wd / batch | 3e-4 / 1e-4 / 2 | 3e-4 / 1e-4 / 2 |
+| affinity / fg loss 權重 | 同 | 同 |
+| **predict_boundary** | — | true |
+| **affinity_contact_weight** | 1.0 | 3.0 |
+| **boundary loss / gating** | — | 有 |
+| seed | 42 | 44（影響可忽略） |
+
+因此「baseline vs boundary(gate-OFF)」分離出訓練期 supervision（boundary head +
+contact 加權）的效果，「gate-OFF vs gate-ON」再分離出推論期 gating 的效果，三者各自可歸因。
+每個模型都用自己在 val 選出的最佳閾值評 test（標準做法）。
+
