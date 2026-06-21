@@ -22,9 +22,10 @@ loss:
   affinity_bce_weight: 1.0
   affinity_dice_weight: 0.5
   affinity_contact_weight: 3.0
-  boundary_pos_weight: 3.0
+  boundary_pos_weight: 1.0
   boundary_bce_weight: 1.0
   boundary_dice_weight: 1.0
+  boundary_dilation: 1
 
 training:
   epochs: 1

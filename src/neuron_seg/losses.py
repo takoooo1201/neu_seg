@@ -37,12 +37,21 @@ def make_affinity_targets(
 
 def make_contact_targets(
     labels: torch.Tensor,
+    dilation: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Create contact-boundary voxel and per-axis contact-edge targets.
 
     A *contact edge* connects two foreground voxels that belong to different
     instances (i.e. the touching face between two neurons). A *contact-boundary
     voxel* is any foreground voxel that participates in at least one contact edge.
+
+    The raw contact-boundary mask is a one-voxel-thick sheet, which is hard for a
+    voxel head to localise (a near miss has zero overlap, so the Dice term gets no
+    gradient and the head collapses to a degenerate constant prediction). When
+    ``dilation > 0`` the boundary mask is grown by that many voxels with a 3D
+    max-pool and re-masked to the foreground, giving a thicker, learnable band.
+    Only the boundary voxel target is dilated; ``contact_edges`` stays exact so
+    the affinity contact-weighting still targets the true touching faces.
 
     Returns:
         boundary: ``(B, 1, Z, Y, X)`` float mask of contact-boundary voxels.
@@ -80,7 +89,16 @@ def make_contact_targets(
         contact_edges[edge_slice] = contact
         boundary[first_slice] |= contact
         boundary[second_slice] |= contact
-    return boundary.unsqueeze(1).float(), contact_edges
+
+    boundary_target = boundary.unsqueeze(1).float()
+    if dilation > 0:
+        kernel = 2 * dilation + 1
+        boundary_target = F.max_pool3d(
+            boundary_target, kernel_size=kernel, stride=1, padding=dilation
+        )
+        foreground = (labels > 0).unsqueeze(1).float()
+        boundary_target = boundary_target * foreground
+    return boundary_target, contact_edges
 
 
 def soft_dice_loss(
@@ -161,7 +179,9 @@ class AffinityLoss:
         boundary_target: torch.Tensor | None = None
         contact_edges: torch.Tensor | None = None
         if contact_weight != 1.0 or predict_boundary:
-            boundary_target, contact_edges = make_contact_targets(labels)
+            boundary_target, contact_edges = make_contact_targets(
+                labels, dilation=int(self.config.get("boundary_dilation", 0))
+            )
 
         affinity_raw = F.binary_cross_entropy_with_logits(
             affinity_logits, affinities, reduction="none"

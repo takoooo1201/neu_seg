@@ -39,6 +39,13 @@ loss:
   boundary_pos_weight: 1.0
   boundary_bce_weight: 1.0
   boundary_dice_weight: 1.0
+  # The raw contact boundary is a 1-voxel-thick sheet; with pos_weight=1 alone the
+  # head still could not localise it (val Dice loss flat ~0.999, precision pinned
+  # at the floor) because a near-miss prediction has zero overlap and the Dice term
+  # gets no gradient. Dilating the target to a 3-voxel band (foreground-masked)
+  # makes it learnable. Only the boundary voxel target is dilated; the affinity
+  # contact-weighting still targets the exact touching faces.
+  boundary_dilation: 1
 
 training:
   epochs: 50

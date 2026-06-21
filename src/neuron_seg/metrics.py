@@ -50,6 +50,7 @@ def update_batch_counts(
     affinity_counts: BinaryCounts,
     boundary_counts: BinaryCounts | None = None,
     threshold: float = 0.5,
+    boundary_dilation: int = 0,
 ) -> None:
     foreground, affinities, valid = make_affinity_targets(labels)
     foreground_prediction = torch.sigmoid(logits[:, :1]) >= threshold
@@ -57,7 +58,7 @@ def update_batch_counts(
     foreground_counts.update(foreground_prediction, foreground)
     affinity_counts.update(affinity_prediction[valid], affinities[valid])
     if boundary_counts is not None and logits.shape[1] >= 5:
-        boundary_target, _ = make_contact_targets(labels)
+        boundary_target, _ = make_contact_targets(labels, dilation=boundary_dilation)
         boundary_prediction = torch.sigmoid(logits[:, 4:5]) >= threshold
         boundary_counts.update(boundary_prediction, boundary_target.bool())
 

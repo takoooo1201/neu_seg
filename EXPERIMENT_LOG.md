@@ -999,3 +999,41 @@ Dice 拿不到梯度。這是該 pos_weight 的 loss 最佳解，多跑 epoch �
 先看 `val_boundary_precision` 是否離開 0.0002 地板、`val_boundary_dice_loss` 是否開始下降
 （= 真的在定位），再決定是否需要進一步（例如把 boundary target 膨脹 1 voxel 讓薄接觸面更好學）。
 
+## 16. pos_weight=1 仍不足 → 膨脹 boundary target（薄 sheet 問題）
+
+`boundary_pos_weight=1` 重訓到 5 epoch 時仍退化：
+
+| 指標 | pos_weight=1, ep0–4 |
+|---|---|
+| precision | 0.0003→0.0005（仍在地板） |
+| recall | ~0.98（仍釘高） |
+| dice loss | 0.9996→0.9993（仍平在 ~0.999） |
+| f1 | ~0.0008 |
+
+backbone 仍健康（val_loss 1.76→1.60、fg_f1 0.885→0.901、aff_f1 0.859→0.906）。
+
+**根因（非權重）**：contact-boundary target 是 **1-voxel 厚的薄片**。affinity head 同期
+0.86→0.91 學得很快，但 boundary 的 **Dice loss 平在 0.999 完全不動** → 近乎錯位的預測 overlap=0、
+Dice 拿不到梯度 → head 退化成「到處猜正」。純調權重只會在「全正↔全負」之間翻面，**解決不了
+薄 target 不可學的問題**。
+
+**修正**：`make_contact_targets(labels, dilation)`，把 boundary 體素 target 用 3D max-pool
+膨脹 ±1 voxel（3-voxel band）再 mask 回 foreground（`boundary_dilation: 1`）。
+
+- 只膨脹 **boundary 體素 target**；`contact_edges`（affinity 加權用）維持精確，仍對準真正接觸面。
+- 對 gating 安全：band 只在接觸面附近變厚（本來就要切的地方），neuron 內部遠離接觸處仍判定
+  「無 boundary」→ split-healing 不受影響。
+- `metrics.update_batch_counts` 與 `train.run_epoch` 都把 `boundary_dilation` 串進去，
+  讓 boundary 指標對齊訓練 target。
+
+驗證（1-epoch smoke, base_channels=8）：
+
+```text
+膨脹前(薄): val_boundary_precision ~0.0003
+膨脹後:     val_boundary_precision 0.0021  (~7x off the floor at epoch 1)
+pytest: 12 passed（新增 dilation 測試）
+```
+
+判讀：重訓 ~15 分鐘後看 `val_boundary_dice_loss` 是否明顯 <0.99 且 `val_boundary_precision`
+持續上升（= head 真的在定位 3-voxel band）。若成功，gating 才終於有意義的 boundary 訊號可用。
+

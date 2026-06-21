@@ -65,6 +65,7 @@ def run_epoch(
     grad_clip_norm: float,
     description: str,
     track_boundary: bool = False,
+    boundary_dilation: int = 0,
 ) -> dict[str, float]:
     training = optimizer is not None
     model.train(training)
@@ -111,6 +112,7 @@ def run_epoch(
                 foreground_counts,
                 affinity_counts,
                 boundary_counts,
+                boundary_dilation=boundary_dilation,
             )
             totals["loss"] += float(loss.total.detach())
             totals["foreground_bce_loss"] += float(loss.foreground_bce.detach())
@@ -233,6 +235,7 @@ def main() -> None:
 
     model = AffinityUNet3D(**config["model"]).to(device)
     track_boundary = bool(config["model"].get("predict_boundary", False))
+    boundary_dilation = int(config["loss"].get("boundary_dilation", 0))
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=float(config["training"]["learning_rate"]),
@@ -305,6 +308,7 @@ def main() -> None:
             float(config["training"]["grad_clip_norm"]),
             f"Train {epoch + 1}",
             track_boundary=track_boundary,
+            boundary_dilation=boundary_dilation,
         )
         val_metrics = run_epoch(
             model,
@@ -317,6 +321,7 @@ def main() -> None:
             float(config["training"]["grad_clip_norm"]),
             f"Val {epoch + 1}",
             track_boundary=track_boundary,
+            boundary_dilation=boundary_dilation,
         )
         row = {
             "epoch": epoch,

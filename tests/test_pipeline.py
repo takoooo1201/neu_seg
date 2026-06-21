@@ -75,6 +75,21 @@ def test_contact_targets_mark_touching_face() -> None:
     assert boundary[0, 0, 0, 0, 3] == 0
 
 
+def test_contact_target_dilation_thickens_band_within_foreground() -> None:
+    labels = torch.tensor(
+        [[[[1, 1, 2, 2], [1, 1, 2, 2]]]], dtype=torch.int64
+    )
+    thin, thin_edges = make_contact_targets(labels, dilation=0)
+    thick, thick_edges = make_contact_targets(labels, dilation=1)
+    # Dilation grows the boundary band...
+    assert thick.sum() > thin.sum()
+    # ...but never leaks outside the foreground...
+    foreground = (labels > 0).float().unsqueeze(1)
+    assert torch.all(thick <= foreground)
+    # ...and leaves the exact contact edges (used for affinity weighting) untouched.
+    assert torch.equal(thin_edges, thick_edges)
+
+
 def test_affinity_loss_runs_with_boundary_head() -> None:
     config = {
         "foreground_pos_weight": 4.0,
