@@ -61,10 +61,10 @@ def choose_roi(
     return choose_roi_start(intensity_shape, roi_size, center), roi_size
 
 
-def add_selection_score(metrics: dict[str, float]) -> None:
+def add_selection_score(metrics: dict[str, float], aji_weight: float = 0.25) -> None:
     metrics["selection_score"] = (
         metrics["instance_f1_50"]
-        + 0.25 * metrics["aggregated_jaccard_index"]
+        + aji_weight * metrics["aggregated_jaccard_index"]
         + 0.10 * metrics["voxel_dice"]
     )
 
@@ -90,6 +90,13 @@ def main() -> None:
         "--boundary-thresholds", type=float_list, default=[0.5]
     )
     parser.add_argument("--boundary-gating", choices=["on", "off"])
+    parser.add_argument(
+        "--aji-weight",
+        type=float,
+        default=0.25,
+        help="Weight of AJI in selection_score; raise to penalise fragmented "
+        "(over-segmented) threshold choices that transfer poorly to full volume.",
+    )
     args = parser.parse_args()
 
     config = load_config(args.config)
@@ -180,7 +187,7 @@ def main() -> None:
                     ),
                 }
             )
-            add_selection_score(metrics)
+            add_selection_score(metrics, aji_weight=args.aji_weight)
             rows.append(metrics)
             del prediction
         del probability, image_roi, truth_roi

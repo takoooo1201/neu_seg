@@ -100,6 +100,32 @@ def soft_dice_loss(
     return 1.0 - dice.mean()
 
 
+def balanced_bce(
+    logits: torch.Tensor,
+    target: torch.Tensor,
+    positive_weight: float,
+    epsilon: float = 1e-6,
+) -> torch.Tensor:
+    """Class-balanced BCE that is invariant to positive/negative density.
+
+    The mean BCE over positive voxels and over negative voxels is computed
+    separately, then combined as
+    ``(positive_weight * mean_pos + mean_neg) / (positive_weight + 1)``.
+    Because each class is averaged independently, an extremely rare positive
+    class (e.g. contact-boundary voxels at well under 1% occupancy) is not
+    washed out by the background majority the way a plain mean BCE is. A plain
+    ``pos_weight`` BCE still divides by the total voxel count, so when positives
+    are ~0.1% of the volume its gradient signal collapses toward zero; this form
+    does not.
+    """
+    raw = F.binary_cross_entropy_with_logits(logits, target, reduction="none")
+    positive = target
+    negative = 1.0 - target
+    mean_positive = (raw * positive).sum() / positive.sum().clamp_min(epsilon)
+    mean_negative = (raw * negative).sum() / negative.sum().clamp_min(epsilon)
+    return (positive_weight * mean_positive + mean_negative) / (positive_weight + 1.0)
+
+
 @dataclass
 class LossResult:
     total: torch.Tensor
@@ -157,13 +183,10 @@ class AffinityLoss:
 
         if predict_boundary:
             boundary_logits = logits[:, 4:5]
-            boundary_pos_weight = torch.as_tensor(
-                [self.config.get("boundary_pos_weight", 8.0)],
-                dtype=boundary_logits.dtype,
-                device=boundary_logits.device,
-            )
-            boundary_bce = F.binary_cross_entropy_with_logits(
-                boundary_logits, boundary_target, pos_weight=boundary_pos_weight
+            boundary_bce = balanced_bce(
+                boundary_logits,
+                boundary_target,
+                positive_weight=float(self.config.get("boundary_pos_weight", 3.0)),
             )
             boundary_dice = soft_dice_loss(boundary_logits, boundary_target)
         else:

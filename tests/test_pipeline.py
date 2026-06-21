@@ -2,7 +2,12 @@ import numpy as np
 import torch
 
 from neuron_seg.inference import affinities_to_instances
-from neuron_seg.losses import AffinityLoss, make_affinity_targets, make_contact_targets
+from neuron_seg.losses import (
+    AffinityLoss,
+    balanced_bce,
+    make_affinity_targets,
+    make_contact_targets,
+)
 from neuron_seg.metrics import instance_metrics
 from neuron_seg.model import AffinityUNet3D
 
@@ -79,7 +84,7 @@ def test_affinity_loss_runs_with_boundary_head() -> None:
         "affinity_bce_weight": 1.0,
         "affinity_dice_weight": 0.5,
         "affinity_contact_weight": 3.0,
-        "boundary_pos_weight": 8.0,
+        "boundary_pos_weight": 3.0,
         "boundary_bce_weight": 1.0,
         "boundary_dice_weight": 1.0,
     }
@@ -91,6 +96,33 @@ def test_affinity_loss_runs_with_boundary_head() -> None:
     assert result.boundary_bce.item() > 0
     result.total.backward()
     assert logits.grad is not None
+
+
+def test_balanced_bce_is_invariant_to_negative_density() -> None:
+    # The collapsed-head bug: a plain pos_weight BCE divides by the total voxel
+    # count, so as the background grows the rare-positive gradient vanishes. The
+    # balanced form must stay essentially constant.
+    def balanced_loss(pad: int) -> float:
+        target = torch.zeros((1, 1, 4, 4, 6 + pad))
+        target[0, 0, 1:3, 1:3, 2:4] = 1.0  # a few positive voxels
+        logits = torch.full((1, 1, 4, 4, 6 + pad), -6.0)  # predicts "all negative"
+        return balanced_bce(logits, target, positive_weight=3.0).item()
+
+    def plain_loss(pad: int) -> float:
+        target = torch.zeros((1, 1, 4, 4, 6 + pad))
+        target[0, 0, 1:3, 1:3, 2:4] = 1.0
+        logits = torch.full((1, 1, 4, 4, 6 + pad), -6.0)
+        pos_weight = torch.tensor([3.0])
+        return torch.nn.functional.binary_cross_entropy_with_logits(
+            logits, target, pos_weight=pos_weight
+        ).item()
+
+    dense = balanced_loss(0)
+    sparse = balanced_loss(400)  # 400 extra all-background columns
+    assert dense > 1.0  # missed positives are strongly penalised
+    assert abs(dense - sparse) / dense < 0.05  # invariant to background density
+    # The plain form it replaces collapses toward zero as negatives dominate.
+    assert plain_loss(400) < 0.1 * plain_loss(0)
 
 
 def test_boundary_gating_prevents_spurious_split() -> None:

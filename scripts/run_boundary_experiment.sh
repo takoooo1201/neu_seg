@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
-# End-to-end boundary/contact-supervision experiment.
+# End-to-end boundary/contact-supervision experiment (balanced boundary loss).
 #
 # Trains the contact-boundary model on the 100-brain identity-safe dataset,
 # selects postprocessing thresholds (including the boundary-gating threshold)
 # on the validation ROI only, then evaluates the chosen setting on the full
 # validation and test volumes. A no-gating ablation is run so the contribution
 # of boundary-gated agglomeration can be isolated.
+#
+# The boundary head now uses a density-balanced BCE (losses.balanced_bce) so the
+# rare contact voxels are no longer washed out (the previous plain pos_weight BCE
+# collapsed to val_boundary_f1 == 0 at every epoch). Re-running this script is
+# the retraining entry point; any existing run/report directories are archived
+# first so the prior result is preserved for comparison.
 #
 # Usage:
 #   bash scripts/run_boundary_experiment.sh
@@ -20,6 +26,14 @@ CONFIG="configs/100brain_boundary.yaml"
 RUN_DIR="runs/100brain_boundary"
 REPORTS="reports/100brain-boundary"
 
+# Archive any previous run so retraining never silently overwrites results.
+STAMP="$(date +%Y%m%d-%H%M%S)"
+for DIR in "${RUN_DIR}" "${REPORTS}"; do
+  if [ -e "${DIR}" ]; then
+    echo "==> Archiving previous ${DIR} -> ${DIR}-archive-${STAMP}"
+    mv "${DIR}" "${DIR}-archive-${STAMP}"
+  fi
+done
 mkdir -p "${RUN_DIR}" "${REPORTS}"
 
 echo "==> [1/6] Train contact-boundary model"
@@ -38,9 +52,10 @@ echo "==> [3/6] Tune thresholds on validation ROI (incl. boundary gating)"
   --checkpoint "${RUN_DIR}/best.pt" \
   --all-cases \
   --boundary-gating on \
+  --aji-weight 0.5 \
   --foreground-thresholds 0.45,0.5,0.55,0.6 \
   --affinity-thresholds 0.3,0.35,0.4,0.45 \
-  --min-instance-sizes 1000,1500,3000 \
+  --min-instance-sizes 1500,2000,3000 \
   --boundary-thresholds 0.3,0.4,0.5,0.6,0.7 \
   --output-dir "${REPORTS}/val-roi-tuning"
 

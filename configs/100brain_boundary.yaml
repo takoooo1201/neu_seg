@@ -22,7 +22,12 @@ loss:
   affinity_bce_weight: 1.0
   affinity_dice_weight: 0.5
   affinity_contact_weight: 3.0
-  boundary_pos_weight: 8.0
+  # boundary_pos_weight is now the positive/negative emphasis ratio of the
+  # density-balanced boundary BCE (class means are combined as
+  # pos_weight*mean_pos + mean_neg, normalised by pos_weight + 1). 3.0 keeps the
+  # rare contact voxels learnable without over-predicting boundaries (which
+  # would make the gate cut too aggressively and re-introduce splits).
+  boundary_pos_weight: 3.0
   boundary_bce_weight: 1.0
   boundary_dice_weight: 1.0
 

@@ -872,3 +872,76 @@ bash scripts/run_boundary_experiment.sh
 - 比較 gating on vs off ablation，確認 split count 是否確實下降而 merge 不爆。
 - 若 boundary head F1 偏低，先調 `boundary_pos_weight`；若 over-merge，提高 `boundary_threshold`。
 
+## 14. 第一次 boundary run 結果 + balanced loss 修正
+
+### 14.1 第一次 run（`100brain_boundary`, 60 epoch, 從頭）診斷
+
+| 指標 (test) | baseline | boundary GATE-ON | boundary GATE-OFF |
+|---|---:|---:|---:|
+| F1@0.5 | 0.778 | 0.720 | 0.719 |
+| AJI | 0.639 | 0.534 | 0.593 |
+| voxel_f1 | 0.900 | 0.912 | 0.909 |
+| split | 13.4 | 12.3 | 14.4 |
+| merge | 7.5 | 9.6 | 8.4 |
+| pred_count (true 90.8) | 102.3 | 99.7 | 110.6 |
+
+gating 的乾淨對照（同模型同閾值, test）：pred 110.6→99.7、split 14.4→12.3、
+precision 0.657→0.690（皆改善），但 recall 0.796→0.755、merge 8.4→9.6、AJI 0.593→0.534
+（皆變差）。F1@0.5 幾乎不變。
+
+**根因：boundary head 完全沒學起來。** `val_boundary_f1 = 0.0000` 在全部 60 epoch
+（含 train）都是 0。
+
+```text
+epoch  val_bnd_f1  val_bnd_bce  val_bnd_dice
+   1     0.0000      0.0011       0.9999
+  60     0.0000      0.0029       0.6226
+```
+
+- contact voxel 極稀疏（~0.1% 量級）。`F.binary_cross_entropy_with_logits` 對全體 voxel
+  取平均，海量負樣本把 loss 稀釋到 ~0.001，`boundary_pos_weight=8` 完全不夠 →
+  head 學會「整片輸出接近 0」，BCE 幾乎無梯度。只有 Dice 給梯度（1.0→0.62），但機率
+  從未越過 0.5 → f1@0.5 恆為 0。
+- 旁證：val-ROI tuning top-8 在 boundary_threshold 0.3~0.7 指標完全相同（boundary 機率
+  幾乎全 <0.3，gate 在 ROI 無作用）。selection_score 在各 knob 上平坦 → tuner 退回最寬鬆
+  的 `fg=0.45/aff=0.3/min=1000`，轉移到全腦變碎 → AJI 崩。模型 patch-level
+  `val_fg_f1=0.9239`、`val_aff_f1=0.9194` ≈ baseline，**backbone 沒壞，退步全來自後處理**。
+
+### 14.2 修正：density-balanced boundary BCE
+
+`src/neuron_seg/losses.py` 新增 `balanced_bce`：分別取**正樣本平均**與**負樣本平均**再加權
+合併 `(pos_weight*mean_pos + mean_neg)/(pos_weight+1)`。每個 class 各自平均 →
+對前景/背景密度不變，極稀疏正樣本不會被稀釋。
+
+```text
+boundary_pos_weight 語意改變：原本是 raw BCE pos_weight，現在是
+balanced BCE 的正/負 class 強調比，預設 3.0。
+```
+
+驗證（1-epoch smoke, base_channels=8）：
+
+```text
+修正前: train_boundary_bce_loss ~0.001, val_boundary_f1=0 (60 epoch 都 0)
+修正後: train_boundary_bce_loss 0.3704, val_boundary_bce_loss 0.2371,
+        val_boundary_f1 0.0006 (>0), val_boundary_recall 1.0  # 1 epoch 就活了
+pytest: 11 passed（新增 density-invariance 回歸測試）
+```
+
+### 14.3 其他改動
+
+- `configs/100brain_boundary.yaml`: `boundary_pos_weight 8.0 -> 3.0` + 註解新語意。
+- `scripts/tune_postprocessing.py`: 新增 `--aji-weight`（預設 0.25 維持舊行為），
+  讓 threshold 選擇可加重 AJI、避免選到碎片化的點。
+- `scripts/run_boundary_experiment.sh`: 重跑前先把舊 `runs/`、`reports/` 封存成
+  `*-archive-<時間戳>`；tuning grid `min_instance_size` 下限提到 1500、`--aji-weight 0.5`。
+
+### 14.4 重新訓練
+
+```bash
+bash scripts/run_boundary_experiment.sh
+```
+
+判讀重點：先確認 `runs/100brain_boundary/history.csv` 的 `val_boundary_f1` 明顯 >0
+（例如 >0.3）再看 full-volume；boundary head 有效後，gating on/off ablation 與
+`boundary_threshold` tuning 才有意義。
+
