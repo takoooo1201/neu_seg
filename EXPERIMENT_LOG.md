@@ -1037,3 +1037,71 @@ pytest: 12 passed（新增 dilation 測試）
 判讀：重訓 ~15 分鐘後看 `val_boundary_dice_loss` 是否明顯 <0.99 且 `val_boundary_precision`
 持續上升（= head 真的在定位 3-voxel band）。若成功，gating 才終於有意義的 boundary 訊號可用。
 
+## 17. 最終結果：gate-ON 全面勝過 baseline（dilation=1, pos_weight=1, 50 epoch）
+
+跑完 50 epoch + tuning + full val/test + gate on/off ablation。
+
+### 17.1 patch-level（再次「看起來」退化，但其實有用）
+
+```text
+epoch 50: fg_f1 0.9201, aff_f1 0.9157（貼 baseline）
+          boundary f1@0.5 0.0089, precision 0.0045, dice_loss 0.9931
+```
+
+boundary f1@0.5 仍 ~0——**但這是誤導性指標**。balanced BCE 的常數最佳解是「prob≈0.5 到處」，
+在 threshold 0.5 下會被判成「到處都正」→ recall~1、precision=base rate。然而 head 其實學到了
+**相對結構**（接觸面的機率比內部高），只是對 0.5 校準很差。val ROI tuning 選到
+`boundary_threshold=0.7`，正好把這個相對訊號取出來。
+
+### 17.2 full-volume（每個模型用自己 val 選的閾值；訓練預算/取樣已對齊）
+
+選定閾值：baseline 用自己的；boundary 用 `fg=0.45, aff=0.45, min=1500, boundary=0.7`。
+
+TEST：
+
+| metric | baseline | gate-OFF | gate-ON |
+|---|---:|---:|---:|
+| F1@0.5 | 0.778 | 0.775 | **0.783** |
+| F1@0.75 | 0.563 | 0.539 | **0.566** |
+| PQ@0.5 | 0.623 | 0.614 | **0.625** |
+| AJI | 0.639 | 0.648 | **0.650** |
+| split | 13.4 | 13.3 | **12.5** |
+| merge | 7.5 | **5.9** | 6.3 |
+| P@0.5 / R@0.5 | 0.736 / 0.827 | 0.725 / 0.835 | **0.738 / 0.836** |
+
+VAL：
+
+| metric | baseline | gate-OFF | gate-ON |
+|---|---:|---:|---:|
+| F1@0.5 | 0.791 | 0.804 | **0.816** |
+| AJI | 0.628 | 0.654 | **0.662** |
+| split | 13.5 | 14.3 | **13.0** |
+| merge | 7.4 | **5.3** | 5.6 |
+
+### 17.3 結論
+
+- **gate-ON 在兩個 split 幾乎所有指標都最佳，且勝過 baseline**（test F1@0.5 +0.005、AJI +0.011、
+  split −0.9、merge −1.2；val 差距更大 F1 +0.025、AJI +0.034）。這是目前第一個真正贏 baseline 的設定。
+- 故事一致：**contact 加權 affinity** → 接觸面切得乾淨 → merge 大降（test 7.5→5.9）、AJI 升；
+  **boundary gating** → 內部沒 boundary 不亂切 → split 降（13.3→12.5），且沒把 merge 的好處吐回去。
+- **gate-ON vs gate-OFF 是乾淨 ablation**（同模型同閾值，只切換 gate）：gating 確實降 split、升
+  F1/PQ/AJI/precision → boundary 訊號真的有被用到，即使它的 f1@0.5 很難看。
+- 三次 boundary 失敗的教訓鏈：plain BCE 全 0 → balanced BCE 修活但 pos_weight=3 全 1 →
+  pos_weight=1 仍卡 prob≈0.5 常數 → **dilation 讓薄 sheet 可學 + boundary_threshold=0.7 取出相對訊號** → 成功。
+- 不要只看 patch-level f1；**full-volume instance metrics + gate ablation 才是最終判準**。
+
+### 17.4 產出
+
+```text
+runs/100brain_boundary/{best.pt,history.csv,config.yaml}
+reports/100brain-boundary/training.png
+reports/100brain-boundary/comparison.md         # baseline vs gate-OFF vs gate-ON 表
+reports/100brain-boundary/full-{val,test}/      # gate-ON，含 prediction_labels.nii.gz, comparison.png
+reports/100brain-boundary/full-{val,test}-nogate/
+```
+
+### 17.5 可再優化（非必要）
+
+- boundary head 仍可更好：3×3×3 head（鄰居 context）、或 boundary_dice_weight 加重，可能讓 gating 收益再放大。
+- 對 gate-ON 單獨再做一次 threshold 微調（目前沿用 ROI 選的）。
+
