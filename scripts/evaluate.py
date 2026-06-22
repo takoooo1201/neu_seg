@@ -18,7 +18,11 @@ from neuron_seg.data import (
     load_split_cases,
     normalize_intensity,
 )
-from neuron_seg.inference import affinities_to_instances, sliding_window_predict
+from neuron_seg.inference import (
+    affinities_to_instances,
+    mutex_watershed_instances,
+    sliding_window_predict,
+)
 from neuron_seg.metrics import instance_metrics, semantic_metrics
 from neuron_seg.model import AffinityUNet3D
 from neuron_seg.visualization import save_prediction_figure
@@ -38,6 +42,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--min-instance-size", type=int)
     parser.add_argument("--boundary-threshold", type=float)
     parser.add_argument("--boundary-gating", choices=["on", "off"])
+    parser.add_argument(
+        "--agglomeration", choices=["connected", "mutex"], default="connected"
+    )
+    parser.add_argument("--supervoxel-threshold", type=float, default=0.9)
+    parser.add_argument("--affinity-repulsion", type=float, default=1.0)
+    parser.add_argument("--boundary-repulsion", type=float, default=1.0)
     parser.add_argument("--no-save-probability", action="store_true")
     return parser.parse_args()
 
@@ -110,6 +120,10 @@ def evaluate_case(
     affinity_threshold: float,
     min_instance_size: int,
     boundary_threshold: float | None,
+    agglomeration: str,
+    supervoxel_threshold: float,
+    affinity_repulsion: float,
+    boundary_repulsion: float,
     save_probability: bool,
 ) -> dict[str, float | str | list[int]]:
     intensity = np.load(case.intensity_path, mmap_mode="r")
@@ -132,16 +146,29 @@ def evaluate_case(
         amp=bool(config["training"]["amp"]),
     )
     has_boundary = probability.shape[0] >= 5
-    use_boundary = has_boundary and boundary_threshold is not None
-    prediction = affinities_to_instances(
-        probability[0],
-        probability[1:4],
-        foreground_threshold=foreground_threshold,
-        affinity_threshold=affinity_threshold,
-        min_instance_size=min_instance_size,
-        boundary_probability=probability[4] if use_boundary else None,
-        boundary_threshold=boundary_threshold if use_boundary else 0.5,
-    )
+    if agglomeration == "mutex":
+        prediction = mutex_watershed_instances(
+            probability[0],
+            probability[1:4],
+            foreground_threshold=foreground_threshold,
+            min_instance_size=min_instance_size,
+            boundary_probability=probability[4] if has_boundary else None,
+            supervoxel_threshold=supervoxel_threshold,
+            affinity_repulsion=affinity_repulsion,
+            boundary_repulsion=boundary_repulsion,
+        )
+        use_boundary = has_boundary
+    else:
+        use_boundary = has_boundary and boundary_threshold is not None
+        prediction = affinities_to_instances(
+            probability[0],
+            probability[1:4],
+            foreground_threshold=foreground_threshold,
+            affinity_threshold=affinity_threshold,
+            min_instance_size=min_instance_size,
+            boundary_probability=probability[4] if use_boundary else None,
+            boundary_threshold=boundary_threshold if use_boundary else 0.5,
+        )
 
     metrics = semantic_metrics_with_counts(prediction > 0, truth_roi > 0)
     metrics.update(instance_metrics(prediction, truth_roi, iou_threshold=0.5))
@@ -152,11 +179,17 @@ def evaluate_case(
             "split": split,
             "roi_start_zyx": list(start),
             "roi_shape_zyx": list(roi_size),
+            "agglomeration": agglomeration,
             "foreground_threshold": foreground_threshold,
             "affinity_threshold": affinity_threshold,
             "min_instance_size": min_instance_size,
-            "boundary_gating": use_boundary,
-            "boundary_threshold": float(boundary_threshold) if use_boundary else 0.0,
+            "boundary_gating": use_boundary and agglomeration == "connected",
+            "boundary_threshold": float(boundary_threshold)
+            if (use_boundary and agglomeration == "connected")
+            else 0.0,
+            "supervoxel_threshold": supervoxel_threshold,
+            "affinity_repulsion": affinity_repulsion,
+            "boundary_repulsion": boundary_repulsion,
         }
     )
 
@@ -332,6 +365,10 @@ def main() -> None:
             affinity_threshold=affinity_threshold,
             min_instance_size=min_instance_size,
             boundary_threshold=boundary_threshold,
+            agglomeration=args.agglomeration,
+            supervoxel_threshold=args.supervoxel_threshold,
+            affinity_repulsion=args.affinity_repulsion,
+            boundary_repulsion=args.boundary_repulsion,
             save_probability=not args.no_save_probability,
         )
         rows.append(metrics)
@@ -348,6 +385,10 @@ def main() -> None:
             "min_instance_size": min_instance_size,
             "boundary_gating": boundary_threshold is not None,
             "boundary_threshold": boundary_threshold,
+            "agglomeration": args.agglomeration,
+            "supervoxel_threshold": args.supervoxel_threshold,
+            "affinity_repulsion": args.affinity_repulsion,
+            "boundary_repulsion": args.boundary_repulsion,
         }
     )
     (args.output_dir / "summary.json").write_text(

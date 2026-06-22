@@ -1,7 +1,7 @@
 import numpy as np
 import torch
 
-from neuron_seg.inference import affinities_to_instances
+from neuron_seg.inference import affinities_to_instances, mutex_watershed_instances
 from neuron_seg.losses import (
     AffinityLoss,
     balanced_bce,
@@ -44,6 +44,48 @@ def test_oracle_affinities_reconstruct_instances() -> None:
     metrics = instance_metrics(prediction, labels)
     assert metrics["instance_f1_50"] == 1.0
     assert metrics["aggregated_jaccard_index"] == 1.0
+
+
+def test_mutex_watershed_separates_touching_instances() -> None:
+    labels = np.zeros((5, 6, 8), dtype=np.uint16)
+    labels[1:4, 1:4, 1:4] = 1
+    labels[1:4, 1:4, 4:7] = 2
+    foreground = (labels > 0).astype(np.float32)
+    affinities = np.zeros((3, *labels.shape), dtype=np.float32)
+    affinities[0, :-1] = (labels[:-1] == labels[1:]) & (labels[:-1] > 0)
+    affinities[1, :, :-1] = (labels[:, :-1] == labels[:, 1:]) & (labels[:, :-1] > 0)
+    affinities[2, :, :, :-1] = (labels[:, :, :-1] == labels[:, :, 1:]) & (labels[:, :, :-1] > 0)
+    boundary = np.zeros(labels.shape, dtype=np.float32)
+    boundary[1:4, 1:4, 3] = 1.0  # contact faces
+    boundary[1:4, 1:4, 4] = 1.0
+    result = mutex_watershed_instances(
+        foreground, affinities, foreground_threshold=0.5, min_instance_size=1,
+        boundary_probability=boundary, supervoxel_threshold=0.5,
+        affinity_repulsion=1.0, boundary_repulsion=1.0,
+    )
+    assert len(np.unique(result[result > 0])) == 2
+    assert instance_metrics(result, labels)["instance_f1_50"] == 1.0
+
+
+def test_mutex_watershed_boundary_repulsion_heals_seam() -> None:
+    # One neuron with a weak-affinity seam but no contact boundary: with
+    # affinity_repulsion=0 the only separation signal is the (absent) boundary,
+    # so mutex watershed should keep it whole instead of splitting at the seam.
+    labels = np.zeros((4, 4, 8), dtype=np.uint16)
+    labels[1:3, 1:3, 1:7] = 1
+    foreground = (labels > 0).astype(np.float32)
+    affinities = np.zeros((3, *labels.shape), dtype=np.float32)
+    affinities[0, :-1] = (labels[:-1] == labels[1:]) & (labels[:-1] > 0)
+    affinities[1, :, :-1] = (labels[:, :-1] == labels[:, 1:]) & (labels[:, :-1] > 0)
+    affinities[2, :, :, :-1] = (labels[:, :, :-1] == labels[:, :, 1:]) & (labels[:, :, :-1] > 0)
+    affinities[2, :, :, 3] = 0.2  # weak seam inside the same instance
+    boundary = np.zeros(labels.shape, dtype=np.float32)
+    result = mutex_watershed_instances(
+        foreground, affinities, foreground_threshold=0.5, min_instance_size=1,
+        boundary_probability=boundary, supervoxel_threshold=0.9,
+        affinity_repulsion=0.0, boundary_repulsion=1.0,
+    )
+    assert len(np.unique(result[result > 0])) == 1
 
 
 def test_model_preserves_spatial_shape() -> None:

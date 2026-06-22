@@ -18,7 +18,11 @@ from neuron_seg.data import (
     load_split_cases,
     normalize_intensity,
 )
-from neuron_seg.inference import affinities_to_instances, sliding_window_predict
+from neuron_seg.inference import (
+    affinities_to_instances,
+    mutex_watershed_instances,
+    sliding_window_predict,
+)
 from neuron_seg.metrics import instance_metrics, semantic_metrics
 from neuron_seg.model import AffinityUNet3D
 
@@ -91,6 +95,18 @@ def main() -> None:
     )
     parser.add_argument("--boundary-gating", choices=["on", "off"])
     parser.add_argument(
+        "--agglomeration", choices=["connected", "mutex"], default="connected"
+    )
+    parser.add_argument(
+        "--supervoxel-thresholds", type=float_list, default=[0.9]
+    )
+    parser.add_argument(
+        "--affinity-repulsions", type=float_list, default=[1.0]
+    )
+    parser.add_argument(
+        "--boundary-repulsions", type=float_list, default=[1.0]
+    )
+    parser.add_argument(
         "--aji-weight",
         type=float,
         default=0.25,
@@ -121,15 +137,27 @@ def main() -> None:
     use_boundary = has_boundary and gating_enabled
     boundary_thresholds = args.boundary_thresholds if use_boundary else [None]
 
+    mutex = args.agglomeration == "mutex"
     rows = []
-    combinations = list(
-        product(
-            args.foreground_thresholds,
-            args.affinity_thresholds,
-            args.min_instance_sizes,
-            boundary_thresholds,
+    if mutex:
+        combinations = list(
+            product(
+                args.foreground_thresholds,
+                args.supervoxel_thresholds,
+                args.affinity_repulsions,
+                args.boundary_repulsions,
+                args.min_instance_sizes,
+            )
         )
-    )
+    else:
+        combinations = list(
+            product(
+                args.foreground_thresholds,
+                args.affinity_thresholds,
+                args.min_instance_sizes,
+                boundary_thresholds,
+            )
+        )
     for case in tqdm(cases, desc="Validation cases"):
         intensity = np.load(case.intensity_path, mmap_mode="r")
         truth = np.load(case.labels_path, mmap_mode="r")
@@ -149,34 +177,55 @@ def main() -> None:
             device=device,
             amp=bool(config["training"]["amp"]),
         )
-        for (
-            foreground_threshold,
-            affinity_threshold,
-            min_instance_size,
-            boundary_threshold,
-        ) in tqdm(
+        for combination in tqdm(
             combinations, desc=f"Threshold search {case.case_id}", leave=False
         ):
-            prediction = affinities_to_instances(
-                probability[0],
-                probability[1:4],
-                foreground_threshold=foreground_threshold,
-                affinity_threshold=affinity_threshold,
-                min_instance_size=min_instance_size,
-                boundary_probability=(
-                    probability[4] if boundary_threshold is not None else None
-                ),
-                boundary_threshold=(
-                    boundary_threshold if boundary_threshold is not None else 0.5
-                ),
-            )
-            metrics = semantic_metrics(prediction > 0, truth_roi > 0)
-            metrics.update(instance_metrics(prediction, truth_roi, iou_threshold=0.5))
-            metrics.update(
-                {
-                    "case_id": case.case_id,
-                    "roi_start_zyx": list(start),
-                    "roi_shape_zyx": list(roi_size),
+            if mutex:
+                (
+                    foreground_threshold,
+                    supervoxel_threshold,
+                    affinity_repulsion,
+                    boundary_repulsion,
+                    min_instance_size,
+                ) = combination
+                prediction = mutex_watershed_instances(
+                    probability[0],
+                    probability[1:4],
+                    foreground_threshold=foreground_threshold,
+                    min_instance_size=min_instance_size,
+                    boundary_probability=probability[4] if has_boundary else None,
+                    supervoxel_threshold=supervoxel_threshold,
+                    affinity_repulsion=affinity_repulsion,
+                    boundary_repulsion=boundary_repulsion,
+                )
+                extra = {
+                    "foreground_threshold": foreground_threshold,
+                    "supervoxel_threshold": supervoxel_threshold,
+                    "affinity_repulsion": affinity_repulsion,
+                    "boundary_repulsion": boundary_repulsion,
+                    "min_instance_size": min_instance_size,
+                }
+            else:
+                (
+                    foreground_threshold,
+                    affinity_threshold,
+                    min_instance_size,
+                    boundary_threshold,
+                ) = combination
+                prediction = affinities_to_instances(
+                    probability[0],
+                    probability[1:4],
+                    foreground_threshold=foreground_threshold,
+                    affinity_threshold=affinity_threshold,
+                    min_instance_size=min_instance_size,
+                    boundary_probability=(
+                        probability[4] if boundary_threshold is not None else None
+                    ),
+                    boundary_threshold=(
+                        boundary_threshold if boundary_threshold is not None else 0.5
+                    ),
+                )
+                extra = {
                     "foreground_threshold": foreground_threshold,
                     "affinity_threshold": affinity_threshold,
                     "min_instance_size": min_instance_size,
@@ -185,6 +234,15 @@ def main() -> None:
                         if boundary_threshold is not None
                         else -1.0
                     ),
+                }
+            metrics = semantic_metrics(prediction > 0, truth_roi > 0)
+            metrics.update(instance_metrics(prediction, truth_roi, iou_threshold=0.5))
+            metrics.update(
+                {
+                    "case_id": case.case_id,
+                    "roi_start_zyx": list(start),
+                    "roi_shape_zyx": list(roi_size),
+                    **extra,
                 }
             )
             add_selection_score(metrics, aji_weight=args.aji_weight)
@@ -195,12 +253,21 @@ def main() -> None:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     case_table = pd.DataFrame(rows)
     case_table.to_csv(args.output_dir / "threshold_search_cases.csv", index=False)
-    group_columns = [
-        "foreground_threshold",
-        "affinity_threshold",
-        "min_instance_size",
-        "boundary_threshold",
-    ]
+    if mutex:
+        group_columns = [
+            "foreground_threshold",
+            "supervoxel_threshold",
+            "affinity_repulsion",
+            "boundary_repulsion",
+            "min_instance_size",
+        ]
+    else:
+        group_columns = [
+            "foreground_threshold",
+            "affinity_threshold",
+            "min_instance_size",
+            "boundary_threshold",
+        ]
     metric_columns = [
         column
         for column in case_table.select_dtypes(include="number").columns
