@@ -1105,3 +1105,50 @@ reports/100brain-boundary/full-{val,test}-nogate/
 - boundary head 仍可更好：3×3×3 head（鄰居 context）、或 boundary_dice_weight 加重，可能讓 gating 收益再放大。
 - 對 gate-ON 單獨再做一次 threshold 微調（目前沿用 ROI 選的）。
 
+## 18. Mutex watershed agglomeration（#1，負結果但有價值）
+
+目標：用更好的 agglomeration 同時降 split 與 merge（不是用閾值在兩者間 trade）。在**同一個
+checkpoint**（`runs/100brain_boundary/best.pt`，不重訓）上試 mutex watershed。
+
+### 18.1 方法
+
+`inference.mutex_watershed_instances`：foreground 先在高 affinity 門檻下 CC 成 supervoxel，
+建 region-adjacency graph（attractive=mean affinity；repulsive=`affinity_repulsion*(1-mean_aff)
++ boundary_repulsion*mean_boundary`），用 mutex watershed 全域一致地切分（在 RAG 上跑，數千節點，
+純 Python 也快；affogato/elf 未安裝故自行實作）。CLI：`--agglomeration mutex` 等。
+
+### 18.2 結果（test，各自 val 選參數）
+
+| metric | gate-ON | mutex v1 | mutex v2(低 repulsion) |
+|---|---:|---:|---:|
+| F1@0.5 | **0.783** | 0.760 | 0.766 |
+| F1@0.75 | **0.566** | 0.518 | 0.538 |
+| AJI | 0.650 | 0.655 | 0.652 |
+| split | **12.5** | 14.2 | 14.0 |
+| merge | 6.3 | **5.1** | 5.5 |
+| split+merge | **18.8** | 19.3 | 19.5 |
+
+v1 tuner 選 `affinity_repulsion=1.0`（grid 下界）、`boundary_repulsion=0`；v2 擴大下探選
+`aff_rep=0.5, bnd_rep=0.25`。兩版皆**降 merge 但增 split，總錯誤量比 gate-ON 高**。
+
+### 18.3 結論與診斷
+
+- **mutex 沒贏 gate-ON。** 它只是把 split↔merge 沿 tradeoff 曲線往「少 merge」移動，沒有同時降低。
+- 關鍵：mutex 要「同時降兩者」需要**乾淨的 repulsion 訊號**。我們的 repulsion 只有
+  `(1-affinity)`（在薄處過度切→更多 split）和 boundary head（太未校準，tuner 幾乎不用它，
+  bnd_rep≈0–0.25）。
+- 對照 gate-ON：boundary head 當「**可合併許可**」（low boundary→connect，對其 ~0.5 校準魯棒）有用；
+  當 mutex 的「**強制切開**」訊號則太雜。同一顆 head，一個方向有用、一個方向沒用。
+- 文獻上 mutex watershed 能同時降 split/merge，靠的是**乾淨的 long-range affinity** 當 repulsion。
+  我們沒有 → mutex 發揮不出來。**這正是 #2（long-range affinities）的證據。**
+
+### 18.4 判定
+
+- **production 設定維持 gate-ON**（目前最佳）。
+- 瓶頸是**證據（short-range affinity + 弱 boundary）**，不是 agglomeration 演算法。
+- 下一步建議 **#2：long-range affinities**（多 offset 預測 +z/+y/+x 與 +3/+9…），可同時：
+  (a) 提供 mutex 需要的乾淨 repulsive 長程邊；(b) 用冗餘短長程證據橋接薄纖維斷點（降 split）。
+  屆時 mutex watershed 應能真正同時降 split 與 merge。
+
+產出：`reports/100brain-boundary-mutex{,2}/`；程式：`72b0652`。
+
