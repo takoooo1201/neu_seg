@@ -1152,3 +1152,61 @@ v1 tuner 選 `affinity_repulsion=1.0`（grid 下界）、`boundary_repulsion=0`�
 
 產出：`reports/100brain-boundary-mutex{,2}/`；程式：`72b0652`。
 
+## 19. Long-range affinities（#2）：LR gate-ON 成為新最佳
+
+模型改為預測 short-range（+1）與 long-range（+3, +9）affinity，共 9 個 affinity channel
++ foreground + boundary = 11 channel（`configs/100brain_longrange.yaml`，`affinity_offsets`
+可設定）。訓練預算與 baseline 對齊。同一顆模型用**兩種 agglomeration** 評估。
+
+### 19.1 訓練（健康）
+
+```text
+50 epoch: fg_f1 0.9165, aff_f1(9ch) 0.8888（含較難的 +3/+9），boundary f1@0.5 ~0.009
+aff_f1 從 0.78 一路升到 0.89 → long-range channel 確實可學。
+model params 2.80M（比 5-channel 只多 ~100，head 增 6 output channel）。
+```
+
+### 19.2 Full-volume（test，各自 val 選設定）
+
+| metric | baseline | gate-ON(前最佳) | **LR gate-ON** | LR mutex |
+|---|---:|---:|---:|---:|
+| F1@0.5 | 0.778 | 0.783 | **0.793** | 0.770 |
+| F1@0.75 | 0.563 | 0.566 | **0.589** | 0.550 |
+| PQ@0.5 | 0.623 | 0.625 | **0.634** | 0.611 |
+| AJI | 0.639 | 0.650 | **0.662** | 0.655 |
+| P@0.5 | 0.736 | 0.738 | **0.747** | 0.712 |
+| R@0.5 | 0.827 | 0.836 | **0.846** | 0.841 |
+| split | 13.4 | 12.5 | **12.2** | 14.2 |
+| merge | 7.5 | 6.3 | 6.1 | **5.7** |
+| split+merge | 20.9 | 18.8 | **18.3** | 19.9 |
+
+### 19.3 結論（正面，但機制與預期不同）
+
+- **LR gate-ON 是新最佳**：test 幾乎每個指標最好，且**同時**降 split（13.4→12.2）與 merge
+  （7.5→6.1）vs baseline、也小勝前最佳（F1@0.5 +0.010、F1@0.75 +0.023、AJI +0.012、
+  split+merge 18.8→18.3）。這達成了「同時降 split 與 merge」的目標。
+- **關鍵洞察**：贏的來源**不是 mutex**，而是 **long-range affinity 當 auxiliary task 改善了
+  共用 backbone**。gate-ON 只用 short-range + boundary，卻因為多任務訓練讓 short-range/foreground/
+  boundary 預測都變好（F1@0.75 +0.023 尤其明顯 = instance 邊界更乾淨）。
+- **LR mutex 仍沒贏 gate-ON**：還是把 split 換成 merge（split 14.2、merge 5.7 最低）。
+  診斷：本資料是**稀疏的細神經**，offset 9 常常跨出神經到背景/別的神經 → long-range affinity
+  當 repulsion 訊號偏雜 → mutex 過度切。long-range affinity 在**密集 EM**（空間填滿）才是乾淨的
+  repulsion；在稀疏 FlyCircuit 神經上主要價值是**多任務正則化**，不是直接的 mutex repulsion。
+  tuner 選 long_range_repulsion=0.5（偏低）也印證訊號偏雜。
+
+### 19.4 判定
+
+- **新 production 設定：LR gate-ON**（`runs/100brain_longrange/best.pt` +
+  `--agglomeration connected --boundary-gating on --foreground-threshold 0.45
+  --affinity-threshold 0.45 --min-instance-size 1500 --boundary-threshold 0.7`）。
+- 若特別想壓 merge，可用 LR mutex（merge 最低 5.7），但代價是 split 上升、F1 下降。
+- 產出：`reports/100brain-longrange/`（comparison.md、training.png、mutex/gate full val/test）。
+  程式：`407d91e`。
+
+### 19.5 可再優化
+
+- 三個模型都是各自 val 選閾值；可對 LR gate-ON 再細調 boundary_threshold。
+- long-range 對稀疏神經雜 → 可改用較短的 long offset（如 +3, +5）而非 +9；或只把 long-range
+  當 auxiliary loss、推論完全走 gate-ON。
+- boundary head 3×3×3 / dice 加重仍是獨立可試項。
+
