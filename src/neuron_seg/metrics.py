@@ -5,7 +5,11 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from neuron_seg.losses import make_affinity_targets, make_contact_targets
+from neuron_seg.losses import (
+    DEFAULT_AFFINITY_OFFSETS,
+    make_affinity_targets,
+    make_contact_targets,
+)
 
 
 @dataclass
@@ -51,15 +55,21 @@ def update_batch_counts(
     boundary_counts: BinaryCounts | None = None,
     threshold: float = 0.5,
     boundary_dilation: int = 0,
+    affinity_offsets=DEFAULT_AFFINITY_OFFSETS,
 ) -> None:
-    foreground, affinities, valid = make_affinity_targets(labels)
+    if affinity_offsets is None:
+        affinity_offsets = DEFAULT_AFFINITY_OFFSETS
+    num_affinities = len(affinity_offsets)
+    foreground, affinities, valid = make_affinity_targets(labels, affinity_offsets)
     foreground_prediction = torch.sigmoid(logits[:, :1]) >= threshold
-    affinity_prediction = torch.sigmoid(logits[:, 1:4]) >= threshold
+    affinity_prediction = torch.sigmoid(logits[:, 1 : 1 + num_affinities]) >= threshold
     foreground_counts.update(foreground_prediction, foreground)
     affinity_counts.update(affinity_prediction[valid], affinities[valid])
-    if boundary_counts is not None and logits.shape[1] >= 5:
+    if boundary_counts is not None and logits.shape[1] > 1 + num_affinities:
         boundary_target, _ = make_contact_targets(labels, dilation=boundary_dilation)
-        boundary_prediction = torch.sigmoid(logits[:, 4:5]) >= threshold
+        boundary_prediction = (
+            torch.sigmoid(logits[:, 1 + num_affinities : 2 + num_affinities]) >= threshold
+        )
         boundary_counts.update(boundary_prediction, boundary_target.bool())
 
 

@@ -215,16 +215,17 @@ def _supervoxel_labels(
 
 def _mutex_watershed(
     number_of_nodes: int,
-    node_u: np.ndarray,
-    node_v: np.ndarray,
+    attractive_u: np.ndarray,
+    attractive_v: np.ndarray,
     attractive_weight: np.ndarray,
+    repulsive_u: np.ndarray,
+    repulsive_v: np.ndarray,
     repulsive_weight: np.ndarray,
 ) -> np.ndarray:
     """Mutex watershed clustering on a graph.
 
-    Each node pair contributes an attractive edge (weight ``attractive_weight``)
-    and a repulsive edge (weight ``repulsive_weight``). All edges are processed in
-    descending weight order: an attractive edge merges its endpoints' clusters
+    Attractive and repulsive edges (which may be different edge sets) are processed
+    in descending weight order: an attractive edge merges its endpoints' clusters
     unless a mutex constraint forbids it; a repulsive edge adds a mutex constraint.
     Parameter-free given the edge weights. Returns the root id of every node.
     """
@@ -240,13 +241,15 @@ def _mutex_watershed(
             parent[node], node = root, parent[node]
         return root
 
-    edge_count = len(node_u)
     weight = np.concatenate([attractive_weight, repulsive_weight])
     is_repulsive = np.concatenate(
-        [np.zeros(edge_count, dtype=bool), np.ones(edge_count, dtype=bool)]
+        [
+            np.zeros(len(attractive_weight), dtype=bool),
+            np.ones(len(repulsive_weight), dtype=bool),
+        ]
     )
-    endpoint_u = np.concatenate([node_u, node_u])
-    endpoint_v = np.concatenate([node_v, node_v])
+    endpoint_u = np.concatenate([attractive_u, repulsive_u])
+    endpoint_v = np.concatenate([attractive_v, repulsive_v])
     order = np.argsort(-weight, kind="stable")
 
     for index in order:
@@ -274,88 +277,175 @@ def _mutex_watershed(
     return np.array([find(node) for node in range(number_of_nodes)], dtype=np.int64)
 
 
+def _accumulate_pairs(
+    low: np.ndarray,
+    high: np.ndarray,
+    values: np.ndarray,
+    number_of_supervoxels: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Mean of ``values`` grouped by the unordered supervoxel pair (low, high)."""
+    pair_id = low.astype(np.int64) * (number_of_supervoxels + 1) + high.astype(np.int64)
+    unique_pair, inverse = np.unique(pair_id, return_inverse=True)
+    inverse = inverse.ravel()
+    count = np.bincount(inverse)
+    mean = np.bincount(inverse, weights=values) / count
+    edge_u = (unique_pair // (number_of_supervoxels + 1)).astype(np.int64)
+    edge_v = (unique_pair % (number_of_supervoxels + 1)).astype(np.int64)
+    return edge_u, edge_v, mean
+
+
 def mutex_watershed_instances(
     foreground_probability: np.ndarray,
     affinity_probability: np.ndarray,
-    foreground_threshold: float,
-    min_instance_size: int,
+    affinity_offsets: list[list[int]] = None,
+    foreground_threshold: float = 0.5,
+    min_instance_size: int = 0,
     boundary_probability: np.ndarray | None = None,
     supervoxel_threshold: float = 0.9,
-    affinity_repulsion: float = 1.0,
-    boundary_repulsion: float = 1.0,
+    long_range_repulsion: float = 1.0,
+    affinity_repulsion: float = 0.0,
+    boundary_repulsion: float = 0.0,
 ) -> np.ndarray:
     """Reconstruct instances with a supervoxel mutex-watershed agglomeration.
 
-    Foreground voxels are first oversegmented into supervoxels (connected
-    components at ``supervoxel_threshold``). A region-adjacency graph is built with
-    the mean affinity across each shared face as the attractive weight and
-    ``affinity_repulsion * (1 - mean_affinity) + boundary_repulsion * mean_boundary``
-    as the repulsive weight. Mutex watershed then partitions the supervoxels with
-    global consistency, so a single confident contact (boundary) reliably keeps two
-    neurons apart and a single noisy affinity edge cannot split or merge a neuron.
+    Foreground voxels are oversegmented into supervoxels (connected components of
+    the short-range affinities at ``supervoxel_threshold``). A region-adjacency
+    graph is then partitioned by mutex watershed with:
+
+    - attractive edges between adjacent supervoxels, weight = mean short-range
+      affinity across the shared face;
+    - repulsive edges from low **long-range** affinity between (possibly
+      non-adjacent) supervoxels, weight = ``long_range_repulsion * (1 - affinity)``
+      -- the clean separation signal that lets a single confident long-range
+      "different instance" edge keep two neurons apart;
+    - optional extra repulsion from short-range disaffinity
+      (``affinity_repulsion``) and the contact-boundary head (``boundary_repulsion``).
+
+    ``affinity_offsets`` must list the ``(dz, dy, dx)`` offset of every affinity
+    channel; unit offsets are short-range (attractive + supervoxels), longer ones
+    are the long-range repulsive edges.
     """
+    if affinity_offsets is None:
+        affinity_offsets = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+    offsets = [tuple(int(c) for c in offset) for offset in affinity_offsets]
+
     foreground = foreground_probability >= foreground_threshold
     if not foreground.any():
         return np.zeros(foreground.shape, dtype=np.uint32)
 
-    supervoxels = _supervoxel_labels(
-        foreground, affinity_probability, supervoxel_threshold
+    short_channel_by_axis = {
+        int(np.argmax(np.abs(offset))): channel
+        for channel, offset in enumerate(offsets)
+        if sum(abs(c) for c in offset) == 1
+    }
+    short_affinity = np.stack(
+        [affinity_probability[short_channel_by_axis[axis]] for axis in range(3)]
     )
+    long_range = [
+        channel for channel, offset in enumerate(offsets) if sum(abs(c) for c in offset) > 1
+    ]
+
+    supervoxels = _supervoxel_labels(foreground, short_affinity, supervoxel_threshold)
     number_of_supervoxels = int(supervoxels.max())
     if number_of_supervoxels == 0:
         return np.zeros(foreground.shape, dtype=np.uint32)
 
-    low: list[np.ndarray] = []
-    high: list[np.ndarray] = []
-    affinity_values: list[np.ndarray] = []
-    boundary_values: list[np.ndarray] = []
+    attractive_low: list[np.ndarray] = []
+    attractive_high: list[np.ndarray] = []
+    attractive_value: list[np.ndarray] = []
+    short_repulsion_low: list[np.ndarray] = []
+    short_repulsion_high: list[np.ndarray] = []
+    short_repulsion_value: list[np.ndarray] = []
     for first_slice, second_slice, axis in EDGE_AXES:
         label_first = supervoxels[first_slice]
         label_second = supervoxels[second_slice]
         adjacent = (label_first > 0) & (label_second > 0) & (label_first != label_second)
         if not adjacent.any():
             continue
-        first_ids = label_first[adjacent]
-        second_ids = label_second[adjacent]
-        low.append(np.minimum(first_ids, second_ids))
-        high.append(np.maximum(first_ids, second_ids))
-        affinity_values.append(affinity_probability[axis][first_slice][adjacent])
-        if boundary_probability is not None:
-            boundary_values.append(
+        low = np.minimum(label_first[adjacent], label_second[adjacent])
+        high = np.maximum(label_first[adjacent], label_second[adjacent])
+        affinity = short_affinity[axis][first_slice][adjacent]
+        attractive_low.append(low)
+        attractive_high.append(high)
+        attractive_value.append(affinity)
+        if affinity_repulsion or boundary_repulsion:
+            boundary = (
                 np.maximum(
-                    boundary_probability[first_slice],
-                    boundary_probability[second_slice],
+                    boundary_probability[first_slice], boundary_probability[second_slice]
                 )[adjacent]
+                if (boundary_probability is not None and boundary_repulsion)
+                else np.zeros_like(affinity)
+            )
+            short_repulsion_low.append(low)
+            short_repulsion_high.append(high)
+            short_repulsion_value.append(
+                affinity_repulsion * (1.0 - affinity) + boundary_repulsion * boundary
             )
 
-    if not low:
+    long_repulsion_low: list[np.ndarray] = []
+    long_repulsion_high: list[np.ndarray] = []
+    long_repulsion_value: list[np.ndarray] = []
+    if long_range and long_range_repulsion:
+        for channel in long_range:
+            offset = offsets[channel]
+            first_slice = tuple(slice(0, s - o) for s, o in zip(foreground.shape, offset))
+            second_slice = tuple(slice(o, s) for s, o in zip(foreground.shape, offset))
+            label_first = supervoxels[first_slice]
+            label_second = supervoxels[second_slice]
+            different = (
+                (label_first > 0) & (label_second > 0) & (label_first != label_second)
+            )
+            if not different.any():
+                continue
+            long_repulsion_low.append(
+                np.minimum(label_first[different], label_second[different])
+            )
+            long_repulsion_high.append(
+                np.maximum(label_first[different], label_second[different])
+            )
+            long_repulsion_value.append(
+                long_range_repulsion
+                * (1.0 - affinity_probability[channel][first_slice][different])
+            )
+
+    if not attractive_low:
         cluster_of_supervoxel = np.arange(number_of_supervoxels + 1, dtype=np.int64)
     else:
-        low_ids = np.concatenate(low)
-        high_ids = np.concatenate(high)
-        affinity_concat = np.concatenate(affinity_values)
-        boundary_concat = (
-            np.concatenate(boundary_values)
-            if boundary_values
-            else np.zeros_like(affinity_concat)
+        att_u, att_v, att_w = _accumulate_pairs(
+            np.concatenate(attractive_low),
+            np.concatenate(attractive_high),
+            np.concatenate(attractive_value),
+            number_of_supervoxels,
         )
-        pair_id = low_ids.astype(np.int64) * (number_of_supervoxels + 1) + high_ids
-        unique_pair, inverse = np.unique(pair_id, return_inverse=True)
-        inverse = inverse.ravel()
-        count = np.bincount(inverse)
-        mean_affinity = np.bincount(inverse, weights=affinity_concat) / count
-        mean_boundary = np.bincount(inverse, weights=boundary_concat) / count
-        edge_u = (unique_pair // (number_of_supervoxels + 1)).astype(np.int64)
-        edge_v = (unique_pair % (number_of_supervoxels + 1)).astype(np.int64)
-        attractive = mean_affinity
-        repulsive = np.clip(
-            affinity_repulsion * (1.0 - mean_affinity)
-            + boundary_repulsion * mean_boundary,
-            0.0,
-            None,
-        )
+        repulsion_parts: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        if long_repulsion_low:
+            repulsion_parts.append(
+                _accumulate_pairs(
+                    np.concatenate(long_repulsion_low),
+                    np.concatenate(long_repulsion_high),
+                    np.concatenate(long_repulsion_value),
+                    number_of_supervoxels,
+                )
+            )
+        if short_repulsion_low:
+            repulsion_parts.append(
+                _accumulate_pairs(
+                    np.concatenate(short_repulsion_low),
+                    np.concatenate(short_repulsion_high),
+                    np.concatenate(short_repulsion_value),
+                    number_of_supervoxels,
+                )
+            )
+        if repulsion_parts:
+            rep_u = np.concatenate([part[0] for part in repulsion_parts])
+            rep_v = np.concatenate([part[1] for part in repulsion_parts])
+            rep_w = np.concatenate([part[2] for part in repulsion_parts])
+        else:
+            rep_u = np.empty(0, dtype=np.int64)
+            rep_v = np.empty(0, dtype=np.int64)
+            rep_w = np.empty(0, dtype=np.float64)
         cluster_of_supervoxel = _mutex_watershed(
-            number_of_supervoxels + 1, edge_u, edge_v, attractive, repulsive
+            number_of_supervoxels + 1, att_u, att_v, att_w, rep_u, rep_v, rep_w
         )
 
     instance_of_voxel = cluster_of_supervoxel[supervoxels]

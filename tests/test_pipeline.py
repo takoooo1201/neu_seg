@@ -46,6 +46,47 @@ def test_oracle_affinities_reconstruct_instances() -> None:
     assert metrics["aggregated_jaccard_index"] == 1.0
 
 
+def test_affinity_targets_support_long_range_offset() -> None:
+    labels = torch.tensor([[[[1, 1, 1, 2, 2, 2]]]], dtype=torch.int64)
+    _, affinities, valid = make_affinity_targets(labels, [(0, 0, 1), (0, 0, 3)])
+    assert affinities.shape[1] == 2
+    # +x offset: x2 (id 1) vs x3 (id 2) differ -> 0; x0 vs x1 same -> 1
+    assert affinities[0, 0, 0, 0, 2] == 0
+    assert affinities[0, 0, 0, 0, 0] == 1
+    # +3x offset: x0 (id 1) vs x3 (id 2) differ -> 0, and the pair is valid
+    assert affinities[0, 1, 0, 0, 0] == 0
+    assert valid[0, 1, 0, 0, 0]
+
+
+def test_long_range_repulsion_separates_spurious_short_range_merge() -> None:
+    # Two instances joined by a spuriously high short-range affinity across the
+    # contact. Short-range attraction alone merges them; a long-range offset that
+    # correctly reports "different instance" (low affinity) must pull them apart.
+    labels = np.zeros((3, 3, 8), dtype=np.uint16)
+    labels[..., 1:4] = 1
+    labels[..., 4:7] = 2
+    foreground = (labels > 0).astype(np.float32)
+    offsets = [[1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, 3]]
+    affinities = np.zeros((4, *labels.shape), dtype=np.float32)
+    affinities[0, :-1] = (labels[:-1] == labels[1:]) & (labels[:-1] > 0)
+    affinities[1, :, :-1] = (labels[:, :-1] == labels[:, 1:]) & (labels[:, :-1] > 0)
+    affinities[2, :, :, :-1] = (labels[:, :, :-1] == labels[:, :, 1:]) & (labels[:, :, :-1] > 0)
+    affinities[2, :, :, 3] = 0.95  # spurious short-range merge across the contact
+    affinities[3, :, :, :-3] = (labels[:, :, :-3] == labels[:, :, 3:]) & (labels[:, :, :-3] > 0)
+
+    merged = mutex_watershed_instances(
+        foreground, affinities, offsets, foreground_threshold=0.5, min_instance_size=1,
+        supervoxel_threshold=0.99, long_range_repulsion=0.0,
+    )
+    assert len(np.unique(merged[merged > 0])) == 1
+
+    separated = mutex_watershed_instances(
+        foreground, affinities, offsets, foreground_threshold=0.5, min_instance_size=1,
+        supervoxel_threshold=0.99, long_range_repulsion=1.0,
+    )
+    assert len(np.unique(separated[separated > 0])) == 2
+
+
 def test_mutex_watershed_separates_touching_instances() -> None:
     labels = np.zeros((5, 6, 8), dtype=np.uint16)
     labels[1:4, 1:4, 1:4] = 1

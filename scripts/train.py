@@ -66,6 +66,7 @@ def run_epoch(
     description: str,
     track_boundary: bool = False,
     boundary_dilation: int = 0,
+    affinity_offsets=None,
 ) -> dict[str, float]:
     training = optimizer is not None
     model.train(training)
@@ -113,6 +114,7 @@ def run_epoch(
                 affinity_counts,
                 boundary_counts,
                 boundary_dilation=boundary_dilation,
+                affinity_offsets=affinity_offsets,
             )
             totals["loss"] += float(loss.total.detach())
             totals["foreground_bce_loss"] += float(loss.foreground_bce.detach())
@@ -245,7 +247,10 @@ def main() -> None:
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(total_steps, 1)
     )
-    criterion = AffinityLoss(config["loss"])
+    affinity_offsets = config["model"].get(
+        "affinity_offsets", [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+    )
+    criterion = AffinityLoss(config["loss"], affinity_offsets=affinity_offsets)
     parameter_count = sum(parameter.numel() for parameter in model.parameters())
     print(
         json.dumps(
@@ -309,6 +314,7 @@ def main() -> None:
             f"Train {epoch + 1}",
             track_boundary=track_boundary,
             boundary_dilation=boundary_dilation,
+            affinity_offsets=affinity_offsets,
         )
         val_metrics = run_epoch(
             model,
@@ -322,6 +328,7 @@ def main() -> None:
             f"Val {epoch + 1}",
             track_boundary=track_boundary,
             boundary_dilation=boundary_dilation,
+            affinity_offsets=affinity_offsets,
         )
         row = {
             "epoch": epoch,

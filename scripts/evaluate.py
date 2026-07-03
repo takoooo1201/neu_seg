@@ -46,8 +46,9 @@ def parse_args() -> argparse.Namespace:
         "--agglomeration", choices=["connected", "mutex"], default="connected"
     )
     parser.add_argument("--supervoxel-threshold", type=float, default=0.9)
-    parser.add_argument("--affinity-repulsion", type=float, default=1.0)
-    parser.add_argument("--boundary-repulsion", type=float, default=1.0)
+    parser.add_argument("--long-range-repulsion", type=float, default=1.0)
+    parser.add_argument("--affinity-repulsion", type=float, default=0.0)
+    parser.add_argument("--boundary-repulsion", type=float, default=0.0)
     parser.add_argument("--no-save-probability", action="store_true")
     return parser.parse_args()
 
@@ -122,8 +123,10 @@ def evaluate_case(
     boundary_threshold: float | None,
     agglomeration: str,
     supervoxel_threshold: float,
+    long_range_repulsion: float,
     affinity_repulsion: float,
     boundary_repulsion: float,
+    affinity_offsets: list[list[int]],
     save_probability: bool,
 ) -> dict[str, float | str | list[int]]:
     intensity = np.load(case.intensity_path, mmap_mode="r")
@@ -145,15 +148,19 @@ def evaluate_case(
         device=device,
         amp=bool(config["training"]["amp"]),
     )
-    has_boundary = probability.shape[0] >= 5
+    num_affinities = len(affinity_offsets)
+    boundary_index = 1 + num_affinities
+    has_boundary = probability.shape[0] > boundary_index
     if agglomeration == "mutex":
         prediction = mutex_watershed_instances(
             probability[0],
-            probability[1:4],
+            probability[1 : 1 + num_affinities],
+            affinity_offsets=affinity_offsets,
             foreground_threshold=foreground_threshold,
             min_instance_size=min_instance_size,
-            boundary_probability=probability[4] if has_boundary else None,
+            boundary_probability=probability[boundary_index] if has_boundary else None,
             supervoxel_threshold=supervoxel_threshold,
+            long_range_repulsion=long_range_repulsion,
             affinity_repulsion=affinity_repulsion,
             boundary_repulsion=boundary_repulsion,
         )
@@ -166,7 +173,7 @@ def evaluate_case(
             foreground_threshold=foreground_threshold,
             affinity_threshold=affinity_threshold,
             min_instance_size=min_instance_size,
-            boundary_probability=probability[4] if use_boundary else None,
+            boundary_probability=probability[boundary_index] if use_boundary else None,
             boundary_threshold=boundary_threshold if use_boundary else 0.5,
         )
 
@@ -188,6 +195,7 @@ def evaluate_case(
             if (use_boundary and agglomeration == "connected")
             else 0.0,
             "supervoxel_threshold": supervoxel_threshold,
+            "long_range_repulsion": long_range_repulsion,
             "affinity_repulsion": affinity_repulsion,
             "boundary_repulsion": boundary_repulsion,
         }
@@ -322,6 +330,9 @@ def main() -> None:
     model = AffinityUNet3D(**config["model"]).to(device)
     checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
     model.load_state_dict(checkpoint["model"])
+    affinity_offsets = config["model"].get(
+        "affinity_offsets", [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+    )
     foreground_threshold = (
         args.foreground_threshold
         if args.foreground_threshold is not None
@@ -367,8 +378,10 @@ def main() -> None:
             boundary_threshold=boundary_threshold,
             agglomeration=args.agglomeration,
             supervoxel_threshold=args.supervoxel_threshold,
+            long_range_repulsion=args.long_range_repulsion,
             affinity_repulsion=args.affinity_repulsion,
             boundary_repulsion=args.boundary_repulsion,
+            affinity_offsets=affinity_offsets,
             save_probability=not args.no_save_probability,
         )
         rows.append(metrics)
@@ -387,6 +400,7 @@ def main() -> None:
             "boundary_threshold": boundary_threshold,
             "agglomeration": args.agglomeration,
             "supervoxel_threshold": args.supervoxel_threshold,
+            "long_range_repulsion": args.long_range_repulsion,
             "affinity_repulsion": args.affinity_repulsion,
             "boundary_repulsion": args.boundary_repulsion,
         }

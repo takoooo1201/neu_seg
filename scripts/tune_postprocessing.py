@@ -101,10 +101,13 @@ def main() -> None:
         "--supervoxel-thresholds", type=float_list, default=[0.9]
     )
     parser.add_argument(
-        "--affinity-repulsions", type=float_list, default=[1.0]
+        "--long-range-repulsions", type=float_list, default=[1.0]
     )
     parser.add_argument(
-        "--boundary-repulsions", type=float_list, default=[1.0]
+        "--affinity-repulsions", type=float_list, default=[0.0]
+    )
+    parser.add_argument(
+        "--boundary-repulsions", type=float_list, default=[0.0]
     )
     parser.add_argument(
         "--aji-weight",
@@ -129,7 +132,12 @@ def main() -> None:
     checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
     model.load_state_dict(checkpoint["model"])
 
-    has_boundary = int(getattr(model, "out_channels", 4)) >= 5
+    affinity_offsets = config["model"].get(
+        "affinity_offsets", [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+    )
+    num_affinities = len(affinity_offsets)
+    boundary_index = 1 + num_affinities
+    has_boundary = int(getattr(model, "out_channels", 4)) > boundary_index
     if args.boundary_gating is not None:
         gating_enabled = args.boundary_gating == "on"
     else:
@@ -144,6 +152,7 @@ def main() -> None:
             product(
                 args.foreground_thresholds,
                 args.supervoxel_thresholds,
+                args.long_range_repulsions,
                 args.affinity_repulsions,
                 args.boundary_repulsions,
                 args.min_instance_sizes,
@@ -184,23 +193,27 @@ def main() -> None:
                 (
                     foreground_threshold,
                     supervoxel_threshold,
+                    long_range_repulsion,
                     affinity_repulsion,
                     boundary_repulsion,
                     min_instance_size,
                 ) = combination
                 prediction = mutex_watershed_instances(
                     probability[0],
-                    probability[1:4],
+                    probability[1 : 1 + num_affinities],
+                    affinity_offsets=affinity_offsets,
                     foreground_threshold=foreground_threshold,
                     min_instance_size=min_instance_size,
-                    boundary_probability=probability[4] if has_boundary else None,
+                    boundary_probability=probability[boundary_index] if has_boundary else None,
                     supervoxel_threshold=supervoxel_threshold,
+                    long_range_repulsion=long_range_repulsion,
                     affinity_repulsion=affinity_repulsion,
                     boundary_repulsion=boundary_repulsion,
                 )
                 extra = {
                     "foreground_threshold": foreground_threshold,
                     "supervoxel_threshold": supervoxel_threshold,
+                    "long_range_repulsion": long_range_repulsion,
                     "affinity_repulsion": affinity_repulsion,
                     "boundary_repulsion": boundary_repulsion,
                     "min_instance_size": min_instance_size,
@@ -219,7 +232,9 @@ def main() -> None:
                     affinity_threshold=affinity_threshold,
                     min_instance_size=min_instance_size,
                     boundary_probability=(
-                        probability[4] if boundary_threshold is not None else None
+                        probability[boundary_index]
+                        if boundary_threshold is not None
+                        else None
                     ),
                     boundary_threshold=(
                         boundary_threshold if boundary_threshold is not None else 0.5
@@ -257,6 +272,7 @@ def main() -> None:
         group_columns = [
             "foreground_threshold",
             "supervoxel_threshold",
+            "long_range_repulsion",
             "affinity_repulsion",
             "boundary_repulsion",
             "min_instance_size",

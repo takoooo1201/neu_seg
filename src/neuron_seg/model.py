@@ -69,11 +69,16 @@ class AffinityUNet3D(nn.Module):
         base_channels: int = 16,
         dropout: float = 0.1,
         predict_boundary: bool = False,
+        affinity_offsets: list[list[int]] | None = None,
     ) -> None:
         super().__init__()
         c = base_channels
+        if affinity_offsets is None:
+            affinity_offsets = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+        self.affinity_offsets = [tuple(int(v) for v in offset) for offset in affinity_offsets]
+        self.num_affinities = len(self.affinity_offsets)
         self.predict_boundary = predict_boundary
-        self.out_channels = 5 if predict_boundary else 4
+        self.out_channels = 1 + self.num_affinities + (1 if predict_boundary else 0)
         self.stem = ResidualBlock(1, c)
         self.down1 = DownBlock(c, 2 * c)
         self.down2 = DownBlock(2 * c, 4 * c)

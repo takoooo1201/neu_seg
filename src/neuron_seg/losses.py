@@ -1,37 +1,47 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
 from torch.nn import functional as F
 
+# Nearest-neighbour +z/+y/+x offsets; the short-range attractive affinities.
+DEFAULT_AFFINITY_OFFSETS: tuple[tuple[int, int, int], ...] = (
+    (1, 0, 0),
+    (0, 1, 0),
+    (0, 0, 1),
+)
+
 
 def make_affinity_targets(
     labels: torch.Tensor,
+    offsets: Sequence[Sequence[int]] = DEFAULT_AFFINITY_OFFSETS,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Create foreground and +z/+y/+x same-instance affinity targets."""
+    """Create foreground and same-instance affinity targets for each offset.
+
+    ``offsets`` are non-negative ``(dz, dy, dx)`` neighbour displacements. The
+    affinity for offset k at voxel v is 1 when v and v+offset belong to the same
+    instance and valid when either is foreground; it is stored at v (the "first"
+    voxel). The default offsets are the three +z/+y/+x nearest neighbours, so a
+    call without ``offsets`` reproduces the original short-range behaviour.
+    """
     foreground = (labels > 0).float().unsqueeze(1)
+    spatial = labels.shape[1:]
     affinities = torch.zeros(
-        (labels.shape[0], 3, *labels.shape[1:]),
+        (labels.shape[0], len(offsets), *spatial),
         dtype=torch.float32,
         device=labels.device,
     )
     valid = torch.zeros_like(affinities, dtype=torch.bool)
-
-    pairs = (
-        (labels[:, :-1], labels[:, 1:], (slice(None), 0, slice(None, -1))),
-        (labels[:, :, :-1], labels[:, :, 1:], (slice(None), 1, slice(None), slice(None, -1))),
-        (
-            labels[:, :, :, :-1],
-            labels[:, :, :, 1:],
-            (slice(None), 2, slice(None), slice(None), slice(None, -1)),
-        ),
-    )
-    for first, second, target_slice in pairs:
-        pair_valid = (first > 0) | (second > 0)
-        pair_same = (first == second) & (first > 0)
-        affinities[target_slice] = pair_same.float()
-        valid[target_slice] = pair_valid
+    for channel, offset in enumerate(offsets):
+        first_slice = tuple(slice(0, size - shift) for size, shift in zip(spatial, offset))
+        second_slice = tuple(slice(shift, size) for size, shift in zip(spatial, offset))
+        first = labels[(slice(None), *first_slice)]
+        second = labels[(slice(None), *second_slice)]
+        target_slice = (slice(None), channel, *first_slice)
+        affinities[target_slice] = ((first == second) & (first > 0)).float()
+        valid[target_slice] = (first > 0) | (second > 0)
     return foreground, affinities, valid
 
 
@@ -156,13 +166,23 @@ class LossResult:
 
 
 class AffinityLoss:
-    def __init__(self, config: dict[str, float]) -> None:
+    def __init__(
+        self,
+        config: dict[str, float],
+        affinity_offsets: Sequence[Sequence[int]] = DEFAULT_AFFINITY_OFFSETS,
+    ) -> None:
         self.config = config
+        self.affinity_offsets = tuple(tuple(int(c) for c in o) for o in affinity_offsets)
+        self.num_affinities = len(self.affinity_offsets)
 
     def __call__(self, logits: torch.Tensor, labels: torch.Tensor) -> LossResult:
-        foreground, affinities, valid = make_affinity_targets(labels)
+        num_affinities = self.num_affinities
+        foreground, affinities, valid = make_affinity_targets(
+            labels, self.affinity_offsets
+        )
         foreground_logits = logits[:, :1]
-        affinity_logits = logits[:, 1:4]
+        affinity_logits = logits[:, 1 : 1 + num_affinities]
+        predict_boundary = logits.shape[1] > 1 + num_affinities
 
         pos_weight = torch.as_tensor(
             [self.config["foreground_pos_weight"]],
@@ -175,7 +195,6 @@ class AffinityLoss:
         foreground_dice = soft_dice_loss(foreground_logits, foreground)
 
         contact_weight = float(self.config.get("affinity_contact_weight", 1.0))
-        predict_boundary = logits.shape[1] >= 5
         boundary_target: torch.Tensor | None = None
         contact_edges: torch.Tensor | None = None
         if contact_weight != 1.0 or predict_boundary:
@@ -192,9 +211,16 @@ class AffinityLoss:
             torch.full_like(affinity_raw, self.config["affinity_negative_weight"]),
         )
         if contact_weight != 1.0:
-            affinity_weights = torch.where(
-                contact_edges, affinity_weights * contact_weight, affinity_weights
+            # Contact-weighting only sharpens the short-range (unit-offset) channels,
+            # which are the first up-to-three affinities by convention.
+            short_range = min(3, num_affinities)
+            multiplier = torch.ones_like(affinity_weights)
+            multiplier[:, :short_range] = torch.where(
+                contact_edges[:, :short_range],
+                torch.full_like(multiplier[:, :short_range], contact_weight),
+                torch.ones_like(multiplier[:, :short_range]),
             )
+            affinity_weights = affinity_weights * multiplier
         affinity_weights = affinity_weights * valid
         affinity_bce = (affinity_raw * affinity_weights).sum() / affinity_weights.sum().clamp_min(1)
         affinity_dice = soft_dice_loss(
@@ -202,7 +228,7 @@ class AffinityLoss:
         )
 
         if predict_boundary:
-            boundary_logits = logits[:, 4:5]
+            boundary_logits = logits[:, 1 + num_affinities : 2 + num_affinities]
             boundary_bce = balanced_bce(
                 boundary_logits,
                 boundary_target,
