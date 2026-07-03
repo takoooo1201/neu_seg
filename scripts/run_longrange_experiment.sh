@@ -12,9 +12,9 @@
 set -euo pipefail
 
 PYTHON="${PYTHON:-/home/usr1201/miniconda3/envs/neuron-seg/bin/python}"
-CONFIG="configs/100brain_longrange.yaml"
-RUN_DIR="runs/100brain_longrange"
-REPORTS="reports/100brain-longrange"
+CONFIG="${CONFIG:-configs/100brain_longrange.yaml}"
+RUN_DIR="${RUN_DIR:-runs/100brain_longrange}"
+REPORTS="${REPORTS:-reports/100brain-longrange}"
 
 STAMP="$(date +%Y%m%d-%H%M%S)"
 for DIR in "${RUN_DIR}" "${REPORTS}"; do
