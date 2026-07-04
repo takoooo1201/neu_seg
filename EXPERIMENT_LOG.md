@@ -1210,3 +1210,50 @@ model params 2.80M（比 5-channel 只多 ~100，head 增 6 output channel）。
   當 auxiliary loss、推論完全走 gate-ON。
 - boundary head 3×3×3 / dice 加重仍是獨立可試項。
 
+## 20. Offset sweep：較短 long offset 沒有比較好，+9 仍最佳
+
+依 §19.5，測試較短的 long offset（單 GPU 依序跑）：
+
+- `lr135`：+1, +3, +5（max 5）
+- `lr123`：+1, +2, +3（max 3，密集短程 control）
+
+vs 現有 `+1, +3, +9`（=100brain-longrange）。全部 9 channel、預算對齊。
+
+### 20.1 TEST（各自 gate-ON，各自 val 選閾值）
+
+| metric | baseline | +9(最佳) | lr135(+5) | lr123(+2,+3) |
+|---|---:|---:|---:|---:|
+| F1@0.5 | 0.778 | **0.793** | 0.777 | 0.782 |
+| F1@0.75 | 0.563 | **0.589** | 0.580 | 0.582 |
+| AJI | 0.639 | **0.662** | 0.640 | 0.639 |
+| R@0.5 | 0.827 | **0.846** | 0.821 | 0.825 |
+| split | 13.4 | 12.2 | **11.1** | 11.6 |
+| merge | 7.5 | 6.1 | 7.1 | 7.2 |
+
+### 20.2 關鍵發現：affinity-F1 與下游成反比
+
+| model | aff-F1（越短越好學） | F1@0.5（下游） |
+|---|---:|---:|
+| +9 | 0.889（最難） | **0.793（最佳）** |
+| +5 | 0.892 | 0.777 |
+| +2,+3 | 0.901（最易） | 0.782 |
+
+**最難預測的 offset（+9）給出最好的 instance segmentation。** 較短 offset 好學（aff-F1 高）但
+instance 較差。所以增益不是「更多/更乾淨的 affinity 監督」，而是**真正的長程訊號**教會 backbone
+短 offset 學不到的東西。lr123（無真長程、只密集短程）證實：最好學、卻無增益。**寬範圍 / 真長程才是重點。**
+
+### 20.3 副產物
+
+- `lr135 mutex` 的 merge 降到 **3.3**（比 +9-mutex 5.7、baseline 7.5 都低很多）→ 較短 offset
+  確實給更乾淨的 repulsion（印證 §19 診斷），但過度切（split 16.3）→ 非淨勝。若下游特別怕 merge，
+  這是最低 merge 的選項。
+
+### 20.4 判定
+
+- **production 維持 `+1/+3/+9` 的 LR gate-ON**（§19.4）。offset sweep 確認它是 sweet spot，
+  排除較短的替代方案。
+- 更寬（如 +27）預期在稀疏細神經上幾乎必定跨出神經 → 訊號偏雜，低期望值；不建議。
+- 進一步提升的高價值方向已非 offset，而是：boundary head 3×3×3（gate-ON 依賴 boundary）、
+  或用充足算力把 +9 模型訓更久/更大。
+- 產出：`reports/100brain-lr135/`、`reports/100brain-lr123/`；程式 `c239f6b`。
+
