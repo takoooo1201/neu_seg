@@ -1257,3 +1257,55 @@ instance 較差。所以增益不是「更多/更乾淨的 affinity 監督」，
   或用充足算力把 +9 模型訓更久/更大。
 - 產出：`reports/100brain-lr135/`、`reports/100brain-lr123/`；程式 `c239f6b`。
 
+## 21. Boundary head 3×3×3 context head：null 結果
+
+給 contact-boundary channel 專屬的 3×3×3 context head（Conv3d→GroupNorm→SiLU→Conv1×1），
+fg/affinity 維持 1×1（`boundary_head_kernel: 3`，向後相容）。基於最佳的 +1/+3/+9 設定。
+
+### 21.1 TEST
+
+| metric | baseline | +9 gate(最佳) | bhead3 gate | bhead3 mutex |
+|---|---:|---:|---:|---:|
+| F1@0.5 | 0.778 | **0.793** | 0.780 | 0.772 |
+| F1@0.75 | 0.563 | **0.589** | 0.565 | 0.535 |
+| AJI | 0.639 | **0.662** | 0.636 | 0.637 |
+| merge | 7.5 | **6.1** | 7.1 | 6.9 |
+| split+merge | 20.9 | **18.3** | 19.3 | 20.0 |
+
+### 21.2 結論
+
+- **3×3×3 boundary head 沒幫助**：bhead3 gate-ON（0.780）與 +9 gate-ON（0.793）相當甚至略低；
+  boundary dice 全程 ~0.994（與 1×1 相同，無定位改善）。early check（epoch 4）就看到
+  boundary precision/f1/dice 與 1×1 幾乎完全一樣，最終確認。
+- **診斷**：U-Net decoder 已給最後一層很大的 receptive field，末端再加 3×3×3 是冗餘 →
+  head 的 receptive field 不是瓶頸。boundary 的極限是**本質難度**（稀疏薄接觸面），不是 head 容量。
+- 產出：`reports/100brain-bhead3/`；程式 `18b699c`。
+
+## 22. 目前總結與定案
+
+探索鏈（全部有 commit + 測試 + 各節記錄）：
+
+```
+balanced BCE 救活 boundary head → dilation 讓薄 sheet 可學 → gate-ON 首度贏 baseline
+→ mutex(#1) 負結果、指向長程 → long-range(#2) +9 gate-ON 成為最佳（auxiliary-task 效應）
+→ offset sweep：+9 是 sweet spot，較短沒幫助 → 3×3×3 boundary head：null
+```
+
+**定案 production 設定 = +1/+3/+9 LR gate-ON**（`runs/100brain_longrange/best.pt`）：
+
+```bash
+python scripts/evaluate.py \
+  --config runs/100brain_longrange/config.yaml \
+  --checkpoint runs/100brain_longrange/best.pt \
+  --split test --all-cases --full-volume \
+  --agglomeration connected --boundary-gating on \
+  --foreground-threshold 0.45 --affinity-threshold 0.45 \
+  --min-instance-size 1500 --boundary-threshold 0.7
+```
+
+vs baseline（test）：F1@0.5 0.778→**0.793**、F1@0.75 0.563→**0.589**、AJI 0.639→**0.662**、
+split 13.4→**12.2**、merge 7.5→**6.1**（split 與 merge 同時下降）。
+
+架構/演算法層面的點子已收斂到 diminishing returns。剩餘唯一有機會再進步的是**純放大**
+（+9 模型訓更久 / base_channels 加大），非新想法。
+
