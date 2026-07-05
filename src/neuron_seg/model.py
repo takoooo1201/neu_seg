@@ -70,6 +70,7 @@ class AffinityUNet3D(nn.Module):
         dropout: float = 0.1,
         predict_boundary: bool = False,
         affinity_offsets: list[list[int]] | None = None,
+        boundary_head_kernel: int = 1,
     ) -> None:
         super().__init__()
         c = base_channels
@@ -78,6 +79,7 @@ class AffinityUNet3D(nn.Module):
         self.affinity_offsets = [tuple(int(v) for v in offset) for offset in affinity_offsets]
         self.num_affinities = len(self.affinity_offsets)
         self.predict_boundary = predict_boundary
+        self.boundary_head_kernel = boundary_head_kernel
         self.out_channels = 1 + self.num_affinities + (1 if predict_boundary else 0)
         self.stem = ResidualBlock(1, c)
         self.down1 = DownBlock(c, 2 * c)
@@ -90,7 +92,22 @@ class AffinityUNet3D(nn.Module):
         self.up2 = UpBlock(8 * c, 4 * c, 4 * c)
         self.up1 = UpBlock(4 * c, 2 * c, 2 * c)
         self.up0 = UpBlock(2 * c, c, c)
-        self.head = nn.Conv3d(c, self.out_channels, 1)
+        if predict_boundary and boundary_head_kernel > 1:
+            # Detecting "a different instance is nearby" needs spatial context, so
+            # the contact-boundary channel gets its own conv head with a
+            # neighbourhood kernel + nonlinearity, while foreground and the affinities
+            # keep the per-voxel 1x1 head.
+            self.head = nn.Conv3d(c, 1 + self.num_affinities, 1)
+            padding = boundary_head_kernel // 2
+            self.boundary_head: nn.Module | None = nn.Sequential(
+                nn.Conv3d(c, c, boundary_head_kernel, padding=padding, bias=False),
+                nn.GroupNorm(_groups(c), c),
+                nn.SiLU(inplace=True),
+                nn.Conv3d(c, 1, 1),
+            )
+        else:
+            self.head = nn.Conv3d(c, self.out_channels, 1)
+            self.boundary_head = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x0 = self.stem(x)
@@ -100,5 +117,7 @@ class AffinityUNet3D(nn.Module):
         x = self.up2(x3, x2)
         x = self.up1(x, x1)
         x = self.up0(x, x0)
+        if self.boundary_head is not None:
+            return torch.cat([self.head(x), self.boundary_head(x)], dim=1)
         return self.head(x)
 

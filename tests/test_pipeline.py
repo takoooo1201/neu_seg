@@ -142,6 +142,18 @@ def test_boundary_model_has_extra_channel() -> None:
     assert output.shape == (1, 5, 32, 40, 48)
 
 
+def test_boundary_head_kernel_gives_context_head() -> None:
+    model = AffinityUNet3D(
+        base_channels=4, dropout=0.0, predict_boundary=True, boundary_head_kernel=3
+    )
+    assert model.boundary_head is not None
+    assert model.out_channels == 5  # 1 fg + 3 affinity + 1 boundary
+    output = model(torch.randn(1, 1, 16, 16, 16))
+    assert output.shape == (1, 5, 16, 16, 16)
+    # Default (kernel 1) keeps the fused single 1x1 head for backward compatibility.
+    assert AffinityUNet3D(base_channels=4, predict_boundary=True).boundary_head is None
+
+
 def test_contact_targets_mark_touching_face() -> None:
     labels = torch.tensor(
         [[[[1, 1, 2, 2], [1, 1, 2, 2]]]], dtype=torch.int64
