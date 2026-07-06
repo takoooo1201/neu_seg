@@ -1309,3 +1309,42 @@ split 13.4→**12.2**、merge 7.5→**6.1**（split 與 merge 同時下降）。
 架構/演算法層面的點子已收斂到 diminishing returns。剩餘唯一有機會再進步的是**純放大**
 （+9 模型訓更久 / base_channels 加大），非新想法。
 
+## 23. Scale-up：base_channels 32 → 新最佳（尤其 F1@0.75）
+
+放大最佳 +9 設定：`base_channels 16→32`（11.2M params, 4×）、`epochs 50→100`、
+`samples 1600→2400`（`configs/100brain_scale32.yaml`）。11.5h 訓練、fits 5.5GB。
+
+### 23.1 模型 fit 明顯變好
+
+```text
+base=16: aff9 0.8888, val_loss 1.4654
+base=32: aff9 0.9013, val_loss 1.3000（epoch ~90 收斂，之後平）
+```
+
+### 23.2 TEST（scale32 重新調 threshold：affinity 0.4→0.5 修 merge）
+
+| metric | baseline | +9 base16 | scale32 |
+|---|---:|---:|---:|
+| F1@0.5 | 0.778 | 0.793 | **0.796** |
+| F1@0.75 | 0.563 | 0.589 | **0.619** |
+| PQ@0.5 | 0.623 | 0.634 | **0.648** |
+| AJI | 0.639 | **0.662** | 0.654 |
+| split | 13.4 | 12.2 | 11.6 |
+| merge | 7.5 | **6.1** | 7.5 |
+
+VAL 更明顯：scale32 F1@0.5 0.838（+9 0.815）、F1@0.75 0.624（0.578, **+0.046**）、
+AJI 0.676（0.649）、split 10.9 全面勝。
+
+### 23.3 結論
+
+- **scale-up 有效，scale32 成為新最佳**：F1@0.5、F1@0.75、PQ、precision 兩個 split 皆最佳；
+  最大亮點 **F1@0.75（乾淨的高 IoU instance）** test +0.030 / val +0.046 —— 正是增加容量該買到的。
+- 唯一 +9 base16 略勝處：merge 較低（6.1 vs 7.5）→ test AJI 略高（0.662 vs 0.654）。
+- **重要教訓**：越大的模型 affinity 越 sharp，需要**更高的 affinity_threshold**（0.4→0.5）才不會過度
+  連接（merge）。已把 `run_longrange_experiment.sh` 的 gate 調參 grid 放寬到 0.4–0.55。
+- base=32 在 epoch ~90 收斂（val_loss 平）→ 續訓無益；下一個容量槓桿是 base=48 或 128³ patch。
+- **production 更新為 scale32 retuned**：`runs/100brain_scale32/best.pt` +
+  `--agglomeration connected --boundary-gating on --foreground-threshold 0.45
+  --affinity-threshold 0.5 --min-instance-size 1500 --boundary-threshold 0.7`。
+- 產出：`reports/100brain-scale32{,-retune}/`；程式 `83459a1`。
+

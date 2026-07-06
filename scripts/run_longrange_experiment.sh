@@ -65,7 +65,7 @@ echo "==> [5/6] Tune boundary-gated connected components on validation ROI"
 "${PYTHON}" -u scripts/tune_postprocessing.py \
   --config "${RUN_DIR}/config.yaml" --checkpoint "${RUN_DIR}/best.pt" \
   --all-cases --agglomeration connected --boundary-gating on --aji-weight 0.5 \
-  --foreground-thresholds 0.45,0.5 --affinity-thresholds 0.4,0.45 \
+  --foreground-thresholds 0.45,0.5 --affinity-thresholds 0.4,0.45,0.5,0.55 \
   --min-instance-sizes 1500 --boundary-thresholds 0.5,0.6,0.7 \
   --output-dir "${REPORTS}/gate-val-roi-tuning"
 
