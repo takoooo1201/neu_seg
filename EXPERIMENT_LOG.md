@@ -1348,3 +1348,54 @@ AJI 0.676（0.649）、split 10.9 全面勝。
   --affinity-threshold 0.5 --min-instance-size 1500 --boundary-threshold 0.7`。
 - 產出：`reports/100brain-scale32{,-retune}/`；程式 `83459a1`。
 
+## 24. Scale-up base=48：新最佳且修好 base=32 的 merge/AJI
+
+再放大：`base_channels 48`（25.2M params），其餘同 scale32。gate tuner 選
+`affinity_threshold=0.55`（更高，放寬後的 grid 抓到）。
+
+### 24.1 TEST — 完整 scale-up ladder
+
+| metric | baseline | base16 | base32 | base48 |
+|---|---:|---:|---:|---:|
+| F1@0.5 | 0.778 | 0.793 | 0.796 | **0.798** |
+| F1@0.75 | 0.563 | 0.589 | 0.619 | **0.625** |
+| PQ@0.5 | 0.623 | 0.634 | 0.648 | **0.653** |
+| AJI | 0.639 | 0.662 | 0.654 | **0.664** |
+| split | 13.4 | 12.2 | 11.6 | 11.6 |
+| merge | 7.5 | 6.1 | 7.5 | 6.6 |
+
+VAL：base48 F1@0.5 0.841 / F1@0.75 0.636 / AJI 0.680 / split 10.1 / merge 5.9，全面最佳。
+
+### 24.2 結論與定案
+
+- **base48 是新最佳**，且修好了 base32 的 merge/AJI 退步（merge 7.5→6.6、AJI 0.654→**0.664**，
+  重新超過 base16 的 0.662），同時保留 F1@0.75 的乾淨度增益。
+- 增量遞減很明顯：F1@0.75 增量 16→32 **+0.030**、32→48 **+0.006**；F1@0.5 32→48 **+0.002**（≈噪音）。
+  主要實質增益是 AJI/merge 的重新平衡。
+- **base64 不建議**：~70M params、~30h、預期增益已進入噪音級 → 低價值。
+- **最終定案 production = base48 gate-ON**（`runs/100brain_scale48/best.pt`）：
+
+```bash
+python scripts/evaluate.py \
+  --config runs/100brain_scale48/config.yaml \
+  --checkpoint runs/100brain_scale48/best.pt \
+  --split test --all-cases --full-volume \
+  --agglomeration connected --boundary-gating on \
+  --foreground-threshold 0.45 --affinity-threshold 0.55 \
+  --min-instance-size 1500 --boundary-threshold 0.7
+```
+
+### 24.3 vs baseline（最終戰績，test）
+
+| | baseline | **base48** | Δ |
+|---|---:|---:|---:|
+| F1@0.5 | 0.778 | 0.798 | +0.020 |
+| F1@0.75 | 0.563 | 0.625 | **+0.062** |
+| PQ@0.5 | 0.623 | 0.653 | +0.030 |
+| AJI | 0.639 | 0.664 | +0.025 |
+| split | 13.4 | 11.6 | −1.8 |
+| merge | 7.5 | 6.6 | −0.9 |
+
+split 與 merge 同時下降，所有品質指標上升；高 IoU（F1@0.75）進步最大 +0.062。
+產出：`reports/100brain-scale48/`（含 comparison.md）；程式 `9a7ee5a`。
+
